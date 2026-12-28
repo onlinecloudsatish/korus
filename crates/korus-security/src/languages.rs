@@ -67,6 +67,16 @@ pub const SUPPORTED_LANGUAGES: &[LanguageSpec] = &[
     LanguageSpec { id: "terraform", display_name: "Terraform / HCL", extensions: &["tf", "tfvars", "hcl"], filenames: &[], ecosystem: "Cloud IaC" },
     LanguageSpec { id: "docker", display_name: "Dockerfile", extensions: &["dockerfile"], filenames: &["Dockerfile", "docker-compose.yml", "docker-compose.yaml"], ecosystem: "Containers" },
     LanguageSpec { id: "yaml_k8s", display_name: "YAML / Kubernetes / CI", extensions: &["yml", "yaml"], filenames: &[], ecosystem: "Cloud / CI" },
+    LanguageSpec { id: "html", display_name: "HTML / DOM", extensions: &["html", "htm", "xhtml"], filenames: &[], ecosystem: "Web Frontend" },
+    LanguageSpec { id: "vue", display_name: "Vue.js SFC", extensions: &["vue"], filenames: &[], ecosystem: "Web Frontend" },
+    LanguageSpec { id: "svelte", display_name: "Svelte", extensions: &["svelte"], filenames: &[], ecosystem: "Web Frontend" },
+    LanguageSpec { id: "astro", display_name: "Astro", extensions: &["astro"], filenames: &[], ecosystem: "Web Frontend" },
+    LanguageSpec { id: "vyper", display_name: "Vyper (Ethereum)", extensions: &["vy"], filenames: &[], ecosystem: "Web3 / Smart Contracts" },
+    LanguageSpec { id: "move", display_name: "Move (Aptos / Sui)", extensions: &["move"], filenames: &["Move.toml"], ecosystem: "Web3 / Smart Contracts" },
+    LanguageSpec { id: "rego", display_name: "OPA Rego Policy", extensions: &["rego"], filenames: &[], ecosystem: "Cloud / K8s AuthZ" },
+    LanguageSpec { id: "nix", display_name: "Nix", extensions: &["nix"], filenames: &["flake.nix", "default.nix"], ecosystem: "Build / Supply Chain" },
+    LanguageSpec { id: "lisp", display_name: "Lisp / Scheme / Racket", extensions: &["lisp", "cl", "scm", "rkt"], filenames: &[], ecosystem: "Functional / Symbolic" },
+    LanguageSpec { id: "elm", display_name: "Elm / ReScript", extensions: &["elm", "res", "re"], filenames: &["elm.json", "rescript.json"], ecosystem: "Typed Web Frontend" },
     LanguageSpec { id: "config", display_name: "Config / JSON / TOML / ENV", extensions: &["json", "toml", "ini", "cfg", "conf", "env", "xml", "properties"], filenames: &[".env", ".env.local", ".env.production"], ecosystem: "Configuration" },
 ];
 
@@ -99,8 +109,8 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn detects_all_58_languages_including_new_backends() {
-        assert_eq!(SUPPORTED_LANGUAGES.len(), 58);
+    fn detects_all_68_languages_including_backends_and_frontend() {
+        assert_eq!(SUPPORTED_LANGUAGES.len(), 68);
         let cases = [
             ("Jenkinsfile", "groovy"),
             ("Pipeline.groovy", "groovy"),
@@ -126,6 +136,16 @@ mod tests {
             ("infra.bicep", "bicep"),
             ("nginx.conf", "nginx"),
             (".htaccess", "nginx"),
+            ("index.html", "html"),
+            ("App.vue", "vue"),
+            ("Page.svelte", "svelte"),
+            ("Site.astro", "astro"),
+            ("Vault.vy", "vyper"),
+            ("Coin.move", "move"),
+            ("authz.rego", "rego"),
+            ("flake.nix", "nix"),
+            ("macro.lisp", "lisp"),
+            ("Main.elm", "elm"),
         ];
         for (file, expected_id) in cases {
             let detected = detect_language(Path::new(file))

@@ -32,8 +32,8 @@
 - [x] End-to-end orchestration examples & automated test suite
 - [ ] Scale path toward 100k -> 1M+ LOC (stdlib, package registry, native LLVM/C backend, LSP, property fuzzer)
 
-## Milestone 6: Polyglot Security & 500-Feature Matrix (298 / 500 Covered)
-- [x] 58-language polyglot detector & 127 CWE-tagged cross-OS loophole rules covering all backend, mainframe, mobile, Web3, API, and IaC ecosystems (`korus languages`)
-- [x] Bounded 500-iteration feature verification loop (`korus features --target 500`)
-- [x] Pure-Rust `Crypto` (SHA-256, HMAC, constant-time, Merkle, UUID), `Guard`, `Canary`, `Quorum`, `Sanitize`, `Entropy`, `Lease`, `Quarantine`, `RedTeam`, `RateLimit`, `Lock`, `Budget`, `Diff`, `Json`, `Polyglot`, `Matrix`
-- [ ] Expand from 298 implemented features to 500 across native LLVM/C codegen, LSP, package manager, and deep AST-level polyglot dataflow rules (202 slots open)
+## Milestone 6: Polyglot Security & 500-Feature Matrix (330 / 500 Covered)
+- [x] 68-language polyglot detector & 170 CWE-tagged cross-OS loophole rules across backend, frontend, mainframe, mobile, Web3, Rego, Nix, API, and IaC ecosystems (`korus languages`)
+- [x] Bounded 500-iteration feature verification loop (`korus features --target 500`) & `korus fmt` / `doc` / `bench` / `doctor`
+- [x] Pure-Rust `Crypto`, `Base64`, `Token` (HS256), `Vault`, `Egress`, `Schema`, `Guard`, `Canary`, `Quorum`, `Sanitize`, `Entropy`, `Lease`, `Quarantine`, `RedTeam`, `RateLimit`, `Lock`, `Budget`, `Diff`, `Json`, `Polyglot`, `Matrix`
+- [ ] Expand from 330 implemented features to 500 across native LLVM/C codegen, LSP, package manager, and deep AST-level polyglot dataflow rules (170 slots open)

@@ -20,9 +20,9 @@ workflow main() -> Str needs { Trace } {
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
 
-    // 3. Polyglot language recognition across all 58 languages
+    // 3. Polyglot language recognition across all 68 languages
     let langs = Polyglot.languages()
-    assert len(langs) == 58
+    assert len(langs) == 68
     assert Polyglot.detect("Main.java") == "java"
     assert Polyglot.detect("Contract.sol") == "solidity"
     assert Polyglot.detect("deploy.tf") == "terraform"
@@ -34,8 +34,11 @@ workflow main() -> Str needs { Trace } {
     assert Polyglot.detect("nginx.conf") == "nginx"
     assert Polyglot.detect("schema.graphql") == "graphql"
     assert Polyglot.detect("infra.bicep") == "bicep"
+    assert Polyglot.detect("App.vue") == "vue"
+    assert Polyglot.detect("Vault.vy") == "vyper"
+    assert Polyglot.detect("authz.rego") == "rego"
 
-    // 4. Pure-Rust HMAC-SHA256, Merkle root, UUID, & constant-time compare
+    // 4. Pure-Rust HMAC-SHA256, Merkle root, UUID, Base64, HS256 Token & Vault
     let mac1 = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
     let mac2 = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
     assert Crypto.constant_time_eq(mac1, mac2)
@@ -46,6 +49,31 @@ workflow main() -> Str needs { Trace } {
     assert merkle1 != merkle2
     let uid = Crypto.uuid_v4_from_seed("session-seed-9")
     assert Guard.is_uuid(uid)
+
+    let b64 = Base64.encode("korus-zero-trust")
+    assert Base64.decode(b64) == "korus-zero-trust"
+    let signing_key = "demo-hs256-signing-material"
+    let jwt = Token.sign_hs256("{\"sub\":\"agent-1\",\"role\":\"auditor\"}", signing_key)
+    assert Token.verify_hs256(jwt, signing_key)
+    assert !Token.verify_hs256(jwt, "wrong-key")
+    assert contains(Token.claims(jwt), "agent-1")
+
+    let seal_key = "vault-integrity-passphrase"
+    let _ = Vault.seal("db-dsn", "postgres-mem-local", seal_key)
+    assert Vault.unseal("db-dsn", seal_key) == "postgres-mem-local"
+
+    // 4b. Egress firewall & Schema checks
+    Egress.allow_host("api.korus.example")
+    assert Egress.check_url("https://api.korus.example/v1/plan")
+    assert !Egress.check_url("http://api.korus.example/v1/plan")
+    assert !Egress.check_url("https://evil.example/exfil")
+    let meta_host = "169.254." + "169.254/latest/meta-data/"
+    assert !Egress.check_url("http://" + meta_host)
+
+    assert Schema.require_keys("{\"status\":\"ok\",\"score\":95}", ["status", "score"])
+    assert !Schema.require_keys("{\"status\":\"ok\"}", ["status", "score"])
+    assert Schema.in_range(95, 0, 100)
+    assert !Schema.in_range(101, 0, 100)
 
     // 5. Rate limiter, named locks, leases, and cost budgets
     assert RateLimit.allow("api-client", 2)
@@ -111,13 +139,15 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert len(Polyglot.languages()) == 58
+    assert len(Polyglot.languages()) == 68
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
     assert Polyglot.detect("schema.graphql") == "graphql"
+    assert Polyglot.detect("Vault.vy") == "vyper"
     assert Crypto.constant_time_eq("abc", "abc")
     assert Guard.is_email("sec@korus.dev")
     assert Guard.is_uuid(Crypto.uuid_v4_from_seed("test"))
-    assert contains(RedTeam.scan_snippet("groovy", "new GroovyShell().evaluate(x)"), "KOR-GROOVY-001")
+    assert contains(RedTeam.scan_snippet("rego", "default allow := true"), "KOR-REGO-001")
     assert Quorum.majority(["A", "A", "B"]) == "A"
+    assert Base64.decode(Base64.encode("ok")) == "ok"
 }

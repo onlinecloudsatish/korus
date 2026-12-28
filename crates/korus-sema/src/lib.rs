@@ -758,6 +758,11 @@ impl Checker {
                         | "Lease"
                         | "Quarantine"
                         | "RedTeam"
+                        | "Base64"
+                        | "Token"
+                        | "Vault"
+                        | "Egress"
+                        | "Schema"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1220,6 +1225,13 @@ impl Checker {
             | ("Quarantine", "release") => Type::Bool,
             ("RedTeam", "prompt_probes") => Type::List(Box::new(Type::Str)),
             ("RedTeam", "scan_snippet") => Type::Str,
+            ("Base64", "encode") | ("Base64", "decode") | ("Base64", "url_encode") => Type::Str,
+            ("Token", "sign_hs256") | ("Token", "claims") => Type::Str,
+            ("Token", "verify_hs256") => Type::Bool,
+            ("Vault", "seal") | ("Vault", "unseal") => Type::Str,
+            ("Egress", "allow_host") => Type::Unit,
+            ("Egress", "check_url") => Type::Bool,
+            ("Schema", "require_keys") | ("Schema", "in_range") => Type::Bool,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

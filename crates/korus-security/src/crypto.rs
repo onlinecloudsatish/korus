@@ -114,8 +114,8 @@ pub fn shannon_entropy(s: &str) -> f64 {
     entropy
 }
 
-/// Pure-Rust RFC 2104 HMAC-SHA256
-pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+/// Pure-Rust RFC 2104 HMAC-SHA256 bytes
+pub fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         let h = sha256_bytes(key);
@@ -137,8 +137,12 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     let mut outer = Vec::with_capacity(64 + 32);
     outer.extend_from_slice(&opad);
     outer.extend_from_slice(&inner_hash);
-    let digest = sha256_bytes(&outer);
+    sha256_bytes(&outer)
+}
 
+/// Computes RFC 2104 HMAC-SHA256 hex digest without external crates.
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let digest = hmac_sha256_bytes(key, message);
     let mut s = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write;
@@ -191,6 +195,66 @@ pub fn uuid_v4_from_seed(seed: &str) -> String {
         bytes[8], bytes[9], bytes[10], bytes[11],
         bytes[12], bytes[13], bytes[14], bytes[15]
     )
+}
+
+const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHA[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ALPHA[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { B64_ALPHA[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64_ALPHA[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub fn base64url_encode(input: &[u8]) -> String {
+    base64_encode(input)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+pub fn base64_decode_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let normalized = input.replace('-', "+").replace('_', "/");
+    let padded_len = (normalized.len() + 3) / 4 * 4;
+    let mut chars: Vec<u8> = normalized.bytes().collect();
+    while chars.len() < padded_len {
+        chars.push(b'=');
+    }
+    let decode_val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((chars.len() / 4) * 3);
+    for chunk in chars.chunks_exact(4) {
+        let a = decode_val(chunk[0]).ok_or_else(|| "invalid base64 char".to_string())?;
+        let b = decode_val(chunk[1]).ok_or_else(|| "invalid base64 char".to_string())?;
+        let c_opt = if chunk[2] == b'=' { None } else { Some(decode_val(chunk[2]).ok_or_else(|| "invalid base64 char".to_string())?) };
+        let d_opt = if chunk[3] == b'=' { None } else { Some(decode_val(chunk[3]).ok_or_else(|| "invalid base64 char".to_string())?) };
+        let triple = (a << 18) | (b << 12) | (c_opt.unwrap_or(0) << 6) | d_opt.unwrap_or(0);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if c_opt.is_some() {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if d_opt.is_some() {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -246,5 +310,17 @@ mod tests {
         assert_eq!(u1, u2);
         assert_eq!(u1.len(), 36);
         assert_eq!(&u1[14..15], "4");
+    }
+
+    #[test]
+    fn base64_and_url_roundtrip() {
+        let raw = b"korus-hs256-payload+/?=";
+        let enc = base64_encode(raw);
+        let url_enc = base64url_encode(raw);
+        assert!(!url_enc.contains('+'));
+        assert!(!url_enc.contains('/'));
+        assert!(!url_enc.contains('='));
+        assert_eq!(base64_decode_bytes(&enc).unwrap(), raw);
+        assert_eq!(base64_decode_bytes(&url_enc).unwrap(), raw);
     }
 }

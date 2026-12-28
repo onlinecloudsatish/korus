@@ -85,6 +85,15 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F063", "Orchestration", "Logical-Step Capability Lease & Revocation (`Lease.issue`/`is_valid`/`revoke`)"),
     ("KOR-F064", "Orchestration", "Autonomous Agent Compromise Quarantine (`Quarantine.isolate` dispatch lock)"),
     ("KOR-F065", "Tooling", "In-Language Self-Adversarial RedTeam Suite (`RedTeam.prompt_probes`/`scan_snippet`)"),
+    ("KOR-F066", "Security", "Pure-Rust RFC 4648 Base64 & Base64URL Codec (`Base64.encode`/`decode`/`url_encode`)"),
+    ("KOR-F067", "Security", "Zero-Dependency HS256 JWT Signer & Verifier rejecting alg=none (`Token.*`)"),
+    ("KOR-F068", "Security", "Authenticated Runtime Secret Vault (`Vault.seal` / `Vault.unseal`)"),
+    ("KOR-F069", "Security", "Programmable SSRF + Domain Allowlist Firewall (`Egress.allow_host` / `check_url`)"),
+    ("KOR-F070", "Security", "Runtime Structured Agent Output Validator (`Schema.require_keys` / `in_range`)"),
+    ("KOR-F071", "Tooling", "Deterministic Source Formatter (`korus fmt [--check]`)"),
+    ("KOR-F072", "Tooling", "AST-Driven Markdown Security & API Doc Generator (`korus doc`)"),
+    ("KOR-F073", "Tooling", "VM Bytecode & Execution Throughput Micro-Bencher (`korus bench`)"),
+    ("KOR-F074", "Tooling", "Built-in Crypto, Language & Loop Health Diagnostic (`korus doctor`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -183,8 +192,8 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert!(report.implemented_count >= 285);
+        assert!(report.implemented_count >= 325);
         assert_eq!(report.implemented_count + report.uncovered_slots, 500);
-        assert_eq!(SUPPORTED_LANGUAGES.len(), 58);
+        assert_eq!(SUPPORTED_LANGUAGES.len(), 68);
     }
 }

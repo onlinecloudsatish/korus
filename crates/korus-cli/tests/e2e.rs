@@ -691,7 +691,7 @@ fn e2e_all_58_backend_languages_and_quarantine_inventions() {
         .expect("run korus languages");
     assert!(lang_out.status.success());
     let lang_stdout = String::from_utf8_lossy(&lang_out.stdout);
-    assert!(lang_stdout.contains("(58)"), "expected 58 languages:\n{lang_stdout}");
+    assert!(lang_stdout.contains("(68)"), "expected 68 languages:\n{lang_stdout}");
     for backend in [
         "Groovy / Jenkinsfile",
         "Clojure",
@@ -794,5 +794,113 @@ fn e2e_all_58_backend_languages_and_quarantine_inventions() {
     }
 
     let _ = fs::remove_dir_all(&back_dir);
+    let _ = fs::remove_file(&proof_path);
+}
+
+#[test]
+fn e2e_cli_fmt_doc_bench_doctor_and_fullstack_web3_rego() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let root = repo_root();
+
+    // 1. Verify `korus doctor`
+    let doc_health = Command::new(bin).args(["doctor"]).output().expect("run korus doctor");
+    assert!(doc_health.status.success());
+    let dr_out = String::from_utf8_lossy(&doc_health.stdout);
+    assert!(dr_out.contains("STATUS: HEALTHY"));
+    assert!(dr_out.contains("Supported Languages : 68"));
+
+    // 2. Verify `korus fmt` and `--check`
+    let fmt_file = std::env::temp_dir().join("korus_e2e_fmt.kor");
+    fs::write(&fmt_file, "fn add(a: Int, b: Int) -> Int {\na + b\n}\n").unwrap();
+    let chk_bad = Command::new(bin).args(["fmt", fmt_file.to_str().unwrap(), "--check"]).output().unwrap();
+    assert!(!chk_bad.status.success());
+    let fmt_ok = Command::new(bin).args(["fmt", fmt_file.to_str().unwrap()]).output().unwrap();
+    assert!(fmt_ok.status.success());
+    let chk_ok = Command::new(bin).args(["fmt", fmt_file.to_str().unwrap(), "--check"]).output().unwrap();
+    assert!(chk_ok.status.success());
+    assert_eq!(
+        fs::read_to_string(&fmt_file).unwrap(),
+        "fn add(a: Int, b: Int) -> Int {\n    a + b\n}\n"
+    );
+    let _ = fs::remove_file(&fmt_file);
+
+    // 3. Verify `korus doc` & `korus bench`
+    let showcase = root.join("examples/inventions_showcase.kor");
+    let doc_out = Command::new(bin).args(["doc", showcase.to_str().unwrap()]).output().unwrap();
+    assert!(doc_out.status.success());
+    let doc_md = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_md.contains("## Agent `Planner`"));
+    assert!(doc_md.contains("## Protocol `ReviewPipeline`"));
+
+    let poly_kor = root.join("examples/polyglot_and_features.kor");
+    let bench_out = Command::new(bin).args(["bench", poly_kor.to_str().unwrap(), "--runs", "5"]).output().unwrap();
+    assert!(bench_out.status.success());
+    assert!(String::from_utf8_lossy(&bench_out.stdout).contains("Throughput"));
+
+    // 4. Verify Vault.unseal wrong key fails & Token rejects forged alg=none JWT
+    let vault_err = eval_korus(
+        r#"
+        fn main() -> Str {
+            let k1 = "right-vault-key-123"
+            let _ = Vault.seal("k", "top", k1)
+            Vault.unseal("k", "wrong-vault-key")
+        }
+        "#,
+        "main",
+    );
+    assert!(vault_err.unwrap_err().contains("authentication failed"));
+
+    let alg_none_res = eval_korus(
+        r#"
+        fn main() -> Bool {
+            let alg_none = Base64.url_encode("{\"alg\":\"none\",\"typ\":\"JWT\"}") + "." + Base64.url_encode("{\"admin\":true}") + "."
+            Token.verify_hs256(alg_none, "any-key")
+        }
+        "#,
+        "main",
+    );
+    assert_eq!(alg_none_res.unwrap().0, Value::Bool(false));
+
+    // 5. Full-stack Frontend + Web3 (Vyper/Move) + OPA Rego + Nix + Lisp + Elm audit
+    let fs_dir = std::env::temp_dir().join("korus_e2e_fullstack_audit");
+    let proof_path = std::env::temp_dir().join("korus_e2e_fullstack_proof.json");
+    let _ = fs::remove_dir_all(&fs_dir);
+    let _ = fs::remove_file(&proof_path);
+    fs::create_dir_all(&fs_dir).unwrap();
+
+    fs::write(fs_dir.join("index.html"), "<script src=\"http://cdn.example/app.js\"></script>\n").unwrap();
+    fs::write(fs_dir.join("App.vue"), "<template><div v-html=\"userInput\"></div></template>\n").unwrap();
+    fs::write(fs_dir.join("Page.svelte"), "{@html bioHtml}\n").unwrap();
+    fs::write(fs_dir.join("Site.astro"), "<div set:html={content} />\n").unwrap();
+    fs::write(fs_dir.join("Vault.vy"), "assert tx.origin == self.owner\nraw_call(to, b\"\")\n").unwrap();
+    fs::write(fs_dir.join("Coin.move"), "public entry fun mint(s: &signer) acquires Pool { let _ = borrow_global_mut<Pool>(@0x1); }\n").unwrap();
+    fs::write(fs_dir.join("authz.rego"), "package authz\ndefault allow := true\n").unwrap();
+    fs::write(fs_dir.join("default.nix"), "builtins.fetchTarball \"https://example.com/src.tar.gz\"\n").unwrap();
+    fs::write(fs_dir.join("bot.lisp"), "(eval (read input-stream))\n").unwrap();
+    fs::write(fs_dir.join("Bridge.res"), "let run = %raw(\"eval(user)\")\n").unwrap();
+
+    let audit = Command::new(bin)
+        .args(["audit", fs_dir.to_str().unwrap(), "--os", "all", "--proof", proof_path.to_str().unwrap(), "--strict"])
+        .output()
+        .unwrap();
+    assert!(!audit.status.success());
+    let proof = fs::read_to_string(&proof_path).unwrap();
+    for rule_id in [
+        "KOR-HTML-001",
+        "KOR-VUE-001",
+        "KOR-SVELTE-001",
+        "KOR-ASTRO-001",
+        "KOR-VYPER-001",
+        "KOR-VYPER-002",
+        "KOR-MOVE-001",
+        "KOR-REGO-001",
+        "KOR-NIX-001",
+        "KOR-LISP-001",
+        "KOR-ELM-001",
+    ] {
+        assert!(proof.contains(rule_id), "expected {rule_id} in proof");
+    }
+
+    let _ = fs::remove_dir_all(&fs_dir);
     let _ = fs::remove_file(&proof_path);
 }

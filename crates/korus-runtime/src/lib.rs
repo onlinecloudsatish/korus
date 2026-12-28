@@ -238,6 +238,8 @@ pub struct SharedEngine {
     pub canary_tokens: Mutex<Vec<String>>,
     pub leases: Mutex<Vec<(String, u64, bool)>>,
     pub quarantined_agents: Mutex<HashMap<usize, String>>,
+    pub vault_store: Mutex<HashMap<String, (String, String)>>,
+    pub allowed_hosts: Mutex<std::collections::HashSet<String>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -264,6 +266,8 @@ impl SharedEngine {
             canary_tokens: Mutex::new(Vec::new()),
             leases: Mutex::new(Vec::new()),
             quarantined_agents: Mutex::new(HashMap::new()),
+            vault_store: Mutex::new(HashMap::new()),
+            allowed_hosts: Mutex::new(std::collections::HashSet::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -2410,6 +2414,172 @@ impl Vm {
                         .join("; ");
                     Ok(Value::Str(summary))
                 }
+            }
+            ("Base64", "encode") => {
+                let s = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::base64_encode(s.as_bytes())))
+            }
+            ("Base64", "url_encode") => {
+                let s = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::base64url_encode(s.as_bytes())))
+            }
+            ("Base64", "decode") => {
+                let s = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let bytes = korus_security::crypto::base64_decode_bytes(&s).map_err(|e| RuntimeError {
+                    message: format!("Base64.decode failed: {e}"),
+                    line,
+                })?;
+                Ok(Value::Str(String::from_utf8_lossy(&bytes).to_string()))
+            }
+            ("Token", "sign_hs256") => {
+                let payload = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let h = korus_security::crypto::base64url_encode(b"{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+                let p = korus_security::crypto::base64url_encode(payload.as_bytes());
+                let signing_input = format!("{h}.{p}");
+                let sig = korus_security::crypto::base64url_encode(
+                    &korus_security::crypto::hmac_sha256_bytes(key.as_bytes(), signing_input.as_bytes()),
+                );
+                Ok(Value::Str(format!("{signing_input}.{sig}")))
+            }
+            ("Token", "verify_hs256") => {
+                let tok = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let parts: Vec<&str> = tok.split('.').collect();
+                if parts.len() != 3 {
+                    return Ok(Value::Bool(false));
+                }
+                let Ok(hdr) = korus_security::crypto::base64_decode_bytes(parts[0]) else {
+                    return Ok(Value::Bool(false));
+                };
+                let hdr_str = String::from_utf8_lossy(&hdr);
+                if !hdr_str.contains("\"HS256\"") || hdr_str.to_ascii_lowercase().contains("none") {
+                    return Ok(Value::Bool(false));
+                }
+                let signing_input = format!("{}.{}", parts[0], parts[1]);
+                let expected = korus_security::crypto::base64url_encode(
+                    &korus_security::crypto::hmac_sha256_bytes(key.as_bytes(), signing_input.as_bytes()),
+                );
+                Ok(Value::Bool(korus_security::crypto::constant_time_eq(
+                    expected.as_bytes(),
+                    parts[2].as_bytes(),
+                )))
+            }
+            ("Token", "claims") => {
+                let tok = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let parts: Vec<&str> = tok.split('.').collect();
+                if parts.len() != 3 {
+                    return Ok(Value::Str(String::new()));
+                }
+                let Ok(raw) = korus_security::crypto::base64_decode_bytes(parts[1]) else {
+                    return Ok(Value::Str(String::new()));
+                };
+                Ok(Value::Str(String::from_utf8_lossy(&raw).to_string()))
+            }
+            ("Vault", "seal") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let plaintext = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let mask = korus_security::crypto::sha256_bytes(format!("enc:{key}:{name}").as_bytes());
+                let enc: Vec<u8> = plaintext
+                    .as_bytes()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ mask[i % mask.len()])
+                    .collect();
+                let enc_b64 = korus_security::crypto::base64url_encode(&enc);
+                let mac = korus_security::crypto::hmac_sha256_hex(
+                    key.as_bytes(),
+                    format!("vault:{name}:{enc_b64}").as_bytes(),
+                );
+                self.engine.vault_store.lock().unwrap().insert(name.clone(), (enc_b64, mac.clone()));
+                self.engine.record("vault_seal", &name, &mac[..12]);
+                Ok(Value::Str(mac))
+            }
+            ("Vault", "unseal") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let entry = self.engine.vault_store.lock().unwrap().get(&name).cloned();
+                let Some((enc_b64, stored_mac)) = entry else {
+                    return Err(RuntimeError {
+                        message: format!("Vault entry `{name}` not found"),
+                        line,
+                    });
+                };
+                let expected_mac = korus_security::crypto::hmac_sha256_hex(
+                    key.as_bytes(),
+                    format!("vault:{name}:{enc_b64}").as_bytes(),
+                );
+                if !korus_security::crypto::constant_time_eq(
+                    expected_mac.as_bytes(),
+                    stored_mac.as_bytes(),
+                ) {
+                    self.engine.record("vault_auth_fail", &name, "mac mismatch");
+                    return Err(RuntimeError {
+                        message: format!("Vault unseal authentication failed for `{name}`"),
+                        line,
+                    });
+                }
+                let enc = korus_security::crypto::base64_decode_bytes(&enc_b64).map_err(|e| RuntimeError {
+                    message: format!("Vault decode error: {e}"),
+                    line,
+                })?;
+                let mask = korus_security::crypto::sha256_bytes(format!("enc:{key}:{name}").as_bytes());
+                let dec: Vec<u8> = enc
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ mask[i % mask.len()])
+                    .collect();
+                self.engine.record("vault_unseal", &name, "ok");
+                Ok(Value::Str(String::from_utf8_lossy(&dec).to_string()))
+            }
+            ("Egress", "allow_host") => {
+                let host = args.first().map(|v| v.to_string()).unwrap_or_default().to_ascii_lowercase();
+                self.engine.allowed_hosts.lock().unwrap().insert(host.clone());
+                self.engine.record("egress_allow", "Egress", host);
+                Ok(Value::Unit)
+            }
+            ("Egress", "check_url") => {
+                let url = args.first().map(|v| v.to_string()).unwrap_or_default();
+                if validate_https_url(&url, line).is_err() {
+                    return Ok(Value::Bool(false));
+                }
+                let after_scheme = url.strip_prefix("https://").unwrap_or("");
+                let host = after_scheme
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let allowed = self.engine.allowed_hosts.lock().unwrap();
+                Ok(Value::Bool(allowed.contains(&host)))
+            }
+            ("Schema", "require_keys") => {
+                let json = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ok = match args.get(1) {
+                    Some(Value::List(keys)) => keys
+                        .iter()
+                        .all(|k| json.contains(&format!("\"{}\":", k.to_string()))),
+                    _ => false,
+                };
+                Ok(Value::Bool(ok))
+            }
+            ("Schema", "in_range") => {
+                let val = match args.first() {
+                    Some(Value::Int(n)) => *n,
+                    _ => return Ok(Value::Bool(false)),
+                };
+                let min = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => i64::MIN,
+                };
+                let max = match args.get(2) {
+                    Some(Value::Int(n)) => *n,
+                    _ => i64::MAX,
+                };
+                Ok(Value::Bool(val >= min && val <= max))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

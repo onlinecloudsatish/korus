@@ -30,6 +30,10 @@ fn main() {
         "stats" => cmd_stats(&args[2..]),
         "features" => cmd_features(&args[2..]),
         "languages" => cmd_languages(),
+        "fmt" => cmd_fmt(&args[2..]),
+        "doc" => cmd_doc(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        "doctor" => cmd_doctor(),
         "help" | "--help" | "-h" => {
             print_help();
             0
@@ -64,7 +68,11 @@ fn print_help() {
            korus repl                             Interactive Korus agent shell\n\
            korus stats [dir]                      Count .kor files and lines\n\
            korus features [--target N] [--list]   Verify feature coverage with a bounded while loop\n\
-           korus languages                        List all supported programming & infra languages"
+           korus languages                        List all supported programming & infra languages\n\
+           korus fmt <file_or_dir> [--check]      Format .kor source indentation deterministically\n\
+           korus doc <file.kor> [--out DOC.md]    Generate Markdown API & capability docs from AST\n\
+           korus bench <file.kor> [--runs N]      Benchmark VM compilation & execution throughput\n\
+           korus doctor                           Run environment, crypto, and security self-check"
     );
 }
 
@@ -823,4 +831,320 @@ fn cmd_languages() -> i32 {
     }
     0
 }
+
+fn format_korus_source(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut indent: usize = 0;
+    let mut prev_blank = false;
+
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !out.is_empty() {
+                out.push('\n');
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        let leading_closes = trimmed.chars().take_while(|&c| c == '}').count();
+        let line_indent = indent.saturating_sub(leading_closes);
+        for _ in 0..line_indent {
+            out.push_str("    ");
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+
+        // Count braces outside string literals and // comments
+        let mut in_str = false;
+        let mut escape = false;
+        let chars: Vec<char> = trimmed.chars().collect();
+        let mut idx = 0;
+        let mut delta: isize = 0;
+        while idx < chars.len() {
+            let c = chars[idx];
+            if escape {
+                escape = false;
+            } else if in_str {
+                if c == '\\' {
+                    escape = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else if c == '/' && chars.get(idx + 1) == Some(&'/') {
+                break;
+            } else if c == '"' {
+                in_str = true;
+            } else if c == '{' {
+                delta += 1;
+            } else if c == '}' {
+                delta -= 1;
+            }
+            idx += 1;
+        }
+        indent = ((indent as isize) + delta).max(0) as usize;
+    }
+
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn cmd_fmt(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: korus fmt <file_or_dir> [--check]");
+        return 1;
+    }
+    let path = Path::new(&args[0]);
+    let check_only = args.iter().any(|a| a == "--check");
+    let files = match collect_kor_files(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut dirty = 0usize;
+    for file in &files {
+        let Ok(src) = fs::read_to_string(file) else {
+            eprintln!("error reading {}", file.display());
+            return 1;
+        };
+        let formatted = format_korus_source(&src);
+        if formatted != src {
+            dirty += 1;
+            if check_only {
+                println!("NEEDS FMT {}", file.display());
+            } else {
+                if let Err(e) = fs::write(file, &formatted) {
+                    eprintln!("failed writing {}: {e}", file.display());
+                    return 1;
+                }
+                println!("FMT {}", file.display());
+            }
+        } else {
+            println!("OK  {}", file.display());
+        }
+    }
+    if check_only && dirty > 0 { 1 } else { 0 }
+}
+
+fn fmt_type_expr(t: &korus_ast::TypeExpr) -> String {
+    if t.args.is_empty() {
+        t.name.clone()
+    } else {
+        let mut s = format!("{}<", t.name);
+        for (i, a) in t.args.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&fmt_type_expr(a));
+        }
+        s.push('>');
+        s
+    }
+}
+
+fn cmd_doc(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: korus doc <file.kor> [--out DOC.md]");
+        return 1;
+    }
+    let file = Path::new(&args[0]);
+    let mut out_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--out" && i + 1 < args.len() {
+            out_path = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            eprintln!("unknown option `{}`", args[i]);
+            return 1;
+        }
+    }
+    let Ok(src) = fs::read_to_string(file) else {
+        eprintln!("error reading {}", file.display());
+        return 1;
+    };
+    let prog = match Parser::from_source(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("parse error: {e}");
+            return 1;
+        }
+    };
+
+    let mut md = format!("# Korus Module Documentation: `{}`\n\n", file.display());
+    for item in &prog.items {
+        match item {
+            korus_ast::Item::Agent(a) => {
+                let needs = if a.needs.is_empty() { "none".to_string() } else { a.needs.join(", ") };
+                md.push_str(&format!("## Agent `{}`\n- **Needs capabilities:** `{}`\n", a.name, needs));
+                if !a.allows.is_empty() {
+                    let rules: Vec<String> = a.allows.iter().map(|al| al.key.clone()).collect();
+                    md.push_str(&format!("- **Guardrails (`allows`):** `{}`\n", rules.join(", ")));
+                }
+                md.push_str(&format!("- **Handlers:** {}\n\n", a.handlers.len()));
+            }
+            korus_ast::Item::Protocol(p) => {
+                md.push_str(&format!("## Protocol `{}`\n", p.name));
+                for edge in &p.edges {
+                    md.push_str(&format!("- `{}` -> `{}` : `{}`\n", edge.from, edge.to, fmt_type_expr(&edge.message_type)));
+                }
+                md.push('\n');
+            }
+            korus_ast::Item::Fn(f) | korus_ast::Item::Workflow(f) => {
+                let kind = if f.is_workflow { "Workflow" } else { "Function" };
+                let params: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, fmt_type_expr(&p.ty))).collect();
+                let ret = f.return_type.as_ref().map(fmt_type_expr).unwrap_or_else(|| "Unit".into());
+                let needs = if f.needs.is_empty() { "pure".to_string() } else { f.needs.join(", ") };
+                md.push_str(&format!("### {} `{}({}) -> {}`\n- **Capabilities:** `{}`\n\n", kind, f.name, params.join(", "), ret, needs));
+            }
+            korus_ast::Item::Struct(s) => {
+                md.push_str(&format!("## Struct `{}` ({} fields)\n\n", s.name, s.fields.len()));
+            }
+            korus_ast::Item::Enum(e) => {
+                md.push_str(&format!("## Enum `{}` ({} variants)\n\n", e.name, e.variants.len()));
+            }
+            korus_ast::Item::TypeAlias(t) => {
+                md.push_str(&format!("## Refinement Type `{}` = `{}`\n\n", t.name, fmt_type_expr(&t.base_type)));
+            }
+            korus_ast::Item::Tool(t) => {
+                md.push_str(&format!("## Tool `{}`\n\n", t.name));
+            }
+            korus_ast::Item::Test(t) => {
+                md.push_str(&format!("- **Test:** `{}`\n", t.name));
+            }
+            korus_ast::Item::Fuzz(fz) => {
+                md.push_str(&format!("- **Fuzz Property:** `{}`\n", fz.name));
+            }
+        }
+    }
+
+    if let Some(p) = out_path {
+        if let Err(e) = fs::write(&p, &md) {
+            eprintln!("failed writing {p}: {e}");
+            return 1;
+        }
+        println!("DOC WRITTEN {p}");
+    } else {
+        println!("{md}");
+    }
+    0
+}
+
+fn cmd_bench(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: korus bench <file.kor> [--runs N] [--fn NAME]");
+        return 1;
+    }
+    let file = Path::new(&args[0]);
+    let mut runs: usize = 50;
+    let mut fn_name = "main".to_string();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--runs" if i + 1 < args.len() => {
+                runs = args[i + 1].parse::<usize>().unwrap_or(50).clamp(1, 10_000);
+                i += 2;
+            }
+            "--fn" if i + 1 < args.len() => {
+                fn_name = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option `{other}`");
+                return 1;
+            }
+        }
+    }
+    let Ok(src) = fs::read_to_string(file) else {
+        eprintln!("error reading {}", file.display());
+        return 1;
+    };
+    let t_compile = Instant::now();
+    let prog = match Parser::from_source(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("parse error: {e}");
+            return 1;
+        }
+    };
+    if let Err(errs) = check_program(&prog) {
+        for e in errs {
+            eprintln!("{e}");
+        }
+        return 1;
+    }
+    let module = match compile_program(&prog) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("compile error: {e}");
+            return 1;
+        }
+    };
+    let compile_us = t_compile.elapsed().as_micros();
+
+    let t_exec = Instant::now();
+    for _ in 0..runs {
+        let mut vm = Vm::new(module.clone());
+        if let Err(e) = vm.run_function(&fn_name, vec![]) {
+            eprintln!("bench runtime error: {e}");
+            return 1;
+        }
+    }
+    let total_exec = t_exec.elapsed();
+    let total_ms = total_exec.as_secs_f64() * 1000.0;
+    let ops_per_sec = if total_exec.as_secs_f64() > 0.0 {
+        (runs as f64) / total_exec.as_secs_f64()
+    } else {
+        0.0
+    };
+    println!("=== Korus VM Benchmark ===");
+    println!("Target      : {}::{}", file.display(), fn_name);
+    println!("Compile     : {} us", compile_us);
+    println!("Runs        : {}", runs);
+    println!("Total Time  : {:.2} ms", total_ms);
+    println!("Throughput  : {:.1} runs/sec", ops_per_sec);
+    0
+}
+
+fn cmd_doctor() -> i32 {
+    let sha_ok = korus_security::crypto::sha256_hex(b"abc")
+        == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let hmac_ok = korus_security::crypto::hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?")
+        == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+    let b64_ok = korus_security::crypto::base64_decode_bytes(&korus_security::crypto::base64url_encode(b"korus"))
+        .map(|v| v == b"korus")
+        .unwrap_or(false);
+    let feat = korus_security::features::verify_feature_loop(500);
+    let lang_count = korus_security::languages::SUPPORTED_LANGUAGES.len();
+    let rule_count = korus_security::rules::POLYGLOT_RULES.len();
+
+    println!("=== Korus Doctor Self-Diagnostic ===");
+    println!("Host OS / Arch      : {} / {}", std::env::consts::OS, std::env::consts::ARCH);
+    println!("NIST SHA-256 Self   : {}", if sha_ok { "PASS" } else { "FAIL" });
+    println!("RFC 4231 HMAC Self  : {}", if hmac_ok { "PASS" } else { "FAIL" });
+    println!("RFC 4648 Base64 Self: {}", if b64_ok { "PASS" } else { "FAIL" });
+    println!("Supported Languages : {}", lang_count);
+    println!("Polyglot CWE Rules  : {}", rule_count);
+    println!(
+        "500-Loop Audit      : {}/{} verified (stopped={})",
+        feat.implemented_count, feat.target_capacity, feat.loop_stopped_cleanly
+    );
+
+    if sha_ok && hmac_ok && b64_ok && feat.loop_stopped_cleanly && feat.all_implemented_verified {
+        println!("STATUS: HEALTHY");
+        0
+    } else {
+        println!("STATUS: DEGRADED");
+        1
+    }
+}
+
 

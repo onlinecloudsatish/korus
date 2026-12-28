@@ -432,6 +432,14 @@ impl Checker {
                     self.check_block(&t.body);
                     self.pop_scope();
                 }
+                Item::Fuzz(fz) => {
+                    self.push_scope();
+                    self.active_caps.clear();
+                    self.current_return_type = Type::Unit;
+                    self.bind(fz.seed_param.clone(), Type::Int, false);
+                    self.check_block(&fz.body);
+                    self.pop_scope();
+                }
                 Item::Protocol(p) => self.check_protocol(p),
                 _ => {}
             }
@@ -662,10 +670,12 @@ impl Checker {
                     );
                 }
             }
-            Stmt::Assert { cond, message, span } => {
+            Stmt::Assert { cond, message, span }
+            | Stmt::Require { cond, message, span }
+            | Stmt::Ensure { cond, message, span } => {
                 let cty = self.check_expr(cond);
                 if !cty.is_compatible(&Type::Bool) {
-                    self.err(*span, format!("`assert` expects Bool, got {:?}", cty));
+                    self.err(*span, format!("contract/assert condition expects Bool, got {:?}", cty));
                 }
                 if let Some(m) = message {
                     self.check_expr(m);
@@ -717,7 +727,21 @@ impl Checker {
             ExprKind::Ident(name) => {
                 if matches!(
                     name.as_str(),
-                    "Llm" | "Fs" | "Clock" | "Trace" | "Net" | "Secret" | "Security"
+                    "Llm"
+                        | "Fs"
+                        | "Clock"
+                        | "Trace"
+                        | "Net"
+                        | "Secret"
+                        | "Security"
+                        | "Snapshot"
+                        | "Policy"
+                        | "Protocol"
+                        | "Memory"
+                        | "Blackboard"
+                        | "Trust"
+                        | "Circuit"
+                        | "Tape"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1015,6 +1039,20 @@ impl Checker {
                 }
                 self.check_block(body)
             }
+            ExprKind::Consensus { quorum, branches } => {
+                let qty = self.check_expr(quorum);
+                if !qty.is_compatible(&Type::Int) {
+                    self.err(quorum.span, "`consensus` quorum must be Int");
+                }
+                let mut first = Type::Any;
+                for (i, (_, br)) in branches.iter().enumerate() {
+                    let t = self.check_expr(br);
+                    if i == 0 {
+                        first = t;
+                    }
+                }
+                first
+            }
             ExprKind::Provide { bindings, body } => {
                 let prev = self.active_caps.clone();
                 for b in bindings {
@@ -1104,12 +1142,32 @@ impl Checker {
                 let inner = args.first().cloned().unwrap_or(Type::Str);
                 Type::Tainted(Box::new(inner))
             }
-            ("Security", "is_tainted") => Type::Bool,
-            ("Security", "sanitize_path") | ("Security", "sanitize_url") => Type::Str,
+            ("Security", "is_tainted") | ("Security", "guard_prompt") => Type::Bool,
+            ("Security", "sanitize_path")
+            | ("Security", "sanitize_url")
+            | ("Security", "scrub_pii")
+            | ("Security", "attest") => Type::Str,
             ("Security", "audit") => {
                 self.require_capability("Fs", span);
                 Type::Str
             }
+            ("Snapshot", "capture") => Type::Int,
+            ("Snapshot", "diff") => Type::Str,
+            ("Policy", "lock") => Type::Str,
+            ("Policy", "verify") => Type::Bool,
+            ("Protocol", "begin") => Type::Int,
+            ("Protocol", "advance") | ("Protocol", "check_acyclic") => Type::Bool,
+            ("Memory", "checkpoint") | ("Memory", "len") => Type::Int,
+            ("Memory", "rollback") => Type::Bool,
+            ("Blackboard", "post") => Type::Unit,
+            ("Blackboard", "read") => Type::Any,
+            ("Blackboard", "topics") => Type::List(Box::new(Type::Str)),
+            ("Trust", "score") | ("Trust", "reward") | ("Trust", "penalize") => Type::Int,
+            ("Circuit", "is_open") | ("Circuit", "record_failure") => Type::Bool,
+            ("Circuit", "record_success") | ("Circuit", "reset") => Type::Unit,
+            ("Tape", "int") => Type::Int,
+            ("Tape", "str") => Type::Str,
+            ("Tape", "choice") => Type::Any,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {
@@ -1168,7 +1226,7 @@ impl Checker {
                 }
                 Type::Bool
             }
-            ("Fs", "Memory") | ("Fs", "Disk") => Type::Any,
+            ("Fs", "Memory") | ("Fs", "Disk") | ("Fs", "SimOs") => Type::Any,
             ("Clock", "now") => {
                 self.require_capability("Clock", span);
                 Type::Int
@@ -1187,6 +1245,14 @@ impl Checker {
             ("Trace", "count") => {
                 self.require_capability("Trace", span);
                 Type::Int
+            }
+            ("Trace", "verify_chain") => {
+                self.require_capability("Trace", span);
+                Type::Bool
+            }
+            ("Trace", "root_hash") => {
+                self.require_capability("Trace", span);
+                Type::Str
             }
             ("Trace", "Ledger") => Type::Any,
             _ => {

@@ -104,6 +104,10 @@ pub enum ProviderSpec {
     LlmHttp { url: String, model: String },
     FsMemory(Arc<Mutex<HashMap<String, String>>>),
     FsDisk(PathBuf),
+    FsSimOs {
+        os: String,
+        files: Arc<Mutex<HashMap<String, String>>>,
+    },
     ClockFixed(i64),
     ClockSystem,
     TraceDefault,
@@ -120,6 +124,9 @@ impl PartialEq for ProviderSpec {
             }
             (Self::FsMemory(a), Self::FsMemory(b)) => Arc::ptr_eq(a, b),
             (Self::FsDisk(a), Self::FsDisk(b)) => a == b,
+            (Self::FsSimOs { os: o1, files: f1 }, Self::FsSimOs { os: o2, files: f2 }) => {
+                o1 == o2 && Arc::ptr_eq(f1, f2)
+            }
             (Self::ClockFixed(a), Self::ClockFixed(b)) => a == b,
             (Self::ClockSystem, Self::ClockSystem) => true,
             (Self::TraceDefault, Self::TraceDefault) => true,
@@ -135,6 +142,8 @@ pub struct TraceEvent {
     pub kind: String,
     pub actor: String,
     pub detail: String,
+    pub prev_hash: String,
+    pub event_hash: String,
 }
 
 #[derive(Debug, Clone)]
@@ -145,10 +154,37 @@ pub struct AgentInstance {
     pub system: String,
     pub max_turns: i64,
     pub turns_used: i64,
+    pub max_tokens: i64,
+    pub tokens_used: i64,
     pub history: Vec<(String, String)>,
+    pub checkpoints: Vec<usize>,
     pub state: BTreeMap<String, Value>,
     pub ask_fn: Option<usize>,
     pub tell_fn: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CircuitState {
+    pub failures: i64,
+    pub threshold: i64,
+    pub open: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtocolSession {
+    pub protocol_name: String,
+    pub current_role: String,
+    pub steps: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeSnapshot {
+    pub agents_count: usize,
+    pub total_turns: i64,
+    pub total_tokens: i64,
+    pub trace_len: usize,
+    pub trace_root: String,
+    pub blackboard_keys: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +227,11 @@ pub struct SharedEngine {
     pub agents: Mutex<Vec<AgentInstance>>,
     pub trace: Mutex<Vec<TraceEvent>>,
     pub stdout: Mutex<Vec<String>>,
+    pub snapshots: Mutex<Vec<RuntimeSnapshot>>,
+    pub blackboard: Mutex<BTreeMap<String, Value>>,
+    pub trust_scores: Mutex<HashMap<usize, i64>>,
+    pub circuits: Mutex<HashMap<String, CircuitState>>,
+    pub protocol_sessions: Mutex<Vec<ProtocolSession>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -206,6 +247,11 @@ impl SharedEngine {
             agents: Mutex::new(Vec::new()),
             trace: Mutex::new(Vec::new()),
             stdout: Mutex::new(Vec::new()),
+            snapshots: Mutex::new(Vec::new()),
+            blackboard: Mutex::new(BTreeMap::new()),
+            trust_scores: Mutex::new(HashMap::new()),
+            circuits: Mutex::new(HashMap::new()),
+            protocol_sessions: Mutex::new(Vec::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -221,18 +267,56 @@ impl SharedEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let detail_str = detail.into();
         let mut trace = self.trace.lock().unwrap();
         if trace.len() >= self.max_trace_events {
             let drain_count = self.max_trace_events / 10;
             trace.drain(0..drain_count.max(1));
         }
+        let prev_hash = trace
+            .last()
+            .map(|e| e.event_hash.clone())
+            .unwrap_or_else(|| "0".repeat(64));
+        let payload = format!("{seq}|{ts}|{kind}|{actor}|{detail_str}|{prev_hash}");
+        let event_hash = korus_security::crypto::sha256_hex(payload.as_bytes());
         trace.push(TraceEvent {
             seq,
             timestamp_ms: ts,
             kind: kind.to_string(),
             actor: actor.to_string(),
-            detail: detail.into(),
+            detail: detail_str,
+            prev_hash,
+            event_hash,
         });
+    }
+
+    pub fn verify_trace_chain(&self) -> bool {
+        let trace = self.trace.lock().unwrap();
+        let mut expected_prev = "0".repeat(64);
+        for (idx, ev) in trace.iter().enumerate() {
+            if idx > 0 && ev.prev_hash != expected_prev {
+                return false;
+            }
+            let payload = format!(
+                "{}|{}|{}|{}|{}|{}",
+                ev.seq, ev.timestamp_ms, ev.kind, ev.actor, ev.detail, ev.prev_hash
+            );
+            let recomputed = korus_security::crypto::sha256_hex(payload.as_bytes());
+            if recomputed != ev.event_hash {
+                return false;
+            }
+            expected_prev = ev.event_hash.clone();
+        }
+        true
+    }
+
+    pub fn trace_root_hash(&self) -> String {
+        self.trace
+            .lock()
+            .unwrap()
+            .last()
+            .map(|e| e.event_hash.clone())
+            .unwrap_or_else(|| "0".repeat(64))
     }
 
     pub fn export_trace_json(&self) -> String {
@@ -241,12 +325,14 @@ impl SharedEngine {
         for (i, ev) in events.iter().enumerate() {
             let comma = if i + 1 < events.len() { "," } else { "" };
             out.push_str(&format!(
-                "  {{\"seq\": {}, \"timestamp_ms\": {}, \"kind\": \"{}\", \"actor\": \"{}\", \"detail\": \"{}\"}}{}\n",
+                "  {{\"seq\": {}, \"timestamp_ms\": {}, \"kind\": \"{}\", \"actor\": \"{}\", \"detail\": \"{}\", \"prev_hash\": \"{}\", \"event_hash\": \"{}\"}}{}\n",
                 ev.seq,
                 ev.timestamp_ms,
                 escape_json(&ev.kind),
                 escape_json(&ev.actor),
                 escape_json(&ev.detail),
+                escape_json(&ev.prev_hash),
+                escape_json(&ev.event_hash),
                 comma
             ));
         }
@@ -306,6 +392,35 @@ impl Vm {
                 Err(e) => self.engine.record("test_fail", &name, &e.message),
             }
             results.push((name, res));
+        }
+        results
+    }
+
+    pub fn run_fuzz_tests(&mut self, runs: usize) -> Vec<(String, Result<usize, (i64, RuntimeError)>)> {
+        let fuzzes = self.engine.module.fuzz_tests.clone();
+        let mut results = Vec::with_capacity(fuzzes.len());
+        for (name, fidx) in fuzzes {
+            let mut failed: Option<(i64, RuntimeError)> = None;
+            for seed in 0..runs {
+                if let Err(err) = self.exec_fn(fidx, vec![Value::Int(seed as i64)]) {
+                    // Shrink toward 0 to find minimal reproducing seed
+                    let mut min_seed = seed as i64;
+                    let mut min_err = err;
+                    for probe in 0..min_seed.min(32) {
+                        if let Err(e2) = self.exec_fn(fidx, vec![Value::Int(probe)]) {
+                            min_seed = probe;
+                            min_err = e2;
+                            break;
+                        }
+                    }
+                    failed = Some((min_seed, min_err));
+                    break;
+                }
+            }
+            match failed {
+                None => results.push((name, Ok(runs))),
+                Some((s, e)) => results.push((name, Err((s, e)))),
+            }
         }
         results
     }
@@ -694,6 +809,31 @@ impl Vm {
                         }
                     }
                 }
+                Op::ContractCheck(kind, has_msg) => {
+                    let msg = if *has_msg {
+                        Some(pop(&mut stack, line)?.to_string())
+                    } else {
+                        None
+                    };
+                    let cond = pop(&mut stack, line)?;
+                    match cond {
+                        Value::Bool(true) => {}
+                        Value::Bool(false) => {
+                            let detail = msg.unwrap_or_else(|| format!("{kind} contract violated"));
+                            self.engine.record("contract_violated", &func.name, &detail);
+                            return Err(RuntimeError {
+                                message: format!("contract `{kind}` violated: {detail}"),
+                                line,
+                            });
+                        }
+                        other => {
+                            return Err(RuntimeError {
+                                message: format!("contract `{kind}` must be Bool, got {other}"),
+                                line,
+                            })
+                        }
+                    }
+                }
                 Op::SpawnAgent(agent_name, field_count) => {
                     let pairs = pop_n(&mut stack, *field_count * 2, line)?;
                     let spec = self
@@ -711,6 +851,15 @@ impl Vm {
                         state.insert(chunk[0].to_string(), chunk[1].clone());
                     }
                     let mut agents = self.engine.agents.lock().unwrap();
+                    if agents.len() >= self.engine.max_agents {
+                        return Err(RuntimeError {
+                            message: format!(
+                                "security limit: max_agents ({}) exceeded",
+                                self.engine.max_agents
+                            ),
+                            line,
+                        });
+                    }
                     let id = agents.len();
                     agents.push(AgentInstance {
                         id,
@@ -719,15 +868,22 @@ impl Vm {
                         system: spec.system.clone(),
                         max_turns: spec.max_turns,
                         turns_used: 0,
+                        max_tokens: spec.max_tokens,
+                        tokens_used: 0,
                         history: Vec::new(),
+                        checkpoints: Vec::new(),
                         state,
                         ask_fn: spec.ask_fn,
                         tell_fn: spec.tell_fn,
                     });
+                    self.engine.trust_scores.lock().unwrap().insert(id, 100);
                     self.engine.record(
                         "agent_spawn",
                         &spec.name,
-                        format!("spawned Agent#{id} (model={}, max_turns={})", spec.model, spec.max_turns),
+                        format!(
+                            "spawned Agent#{id} (model={}, max_turns={}, max_tokens={})",
+                            spec.model, spec.max_turns, spec.max_tokens
+                        ),
                     );
                     stack.push(Value::AgentHandle(id));
                 }
@@ -930,6 +1086,76 @@ impl Vm {
                         None => return Err(last_err.unwrap()),
                     }
                 }
+                Op::RunConsensus { branches } => {
+                    let mut branch_args = Vec::with_capacity(branches.len());
+                    for (label, fidx, cap_count) in branches {
+                        let args = pop_n(&mut stack, *cap_count, line)?;
+                        branch_args.push((label.clone(), *fidx, args));
+                    }
+                    branch_args.reverse();
+                    let quorum_val = pop(&mut stack, line)?;
+                    let Value::Int(quorum) = quorum_val else {
+                        return Err(RuntimeError {
+                            message: "consensus quorum must be Int".into(),
+                            line,
+                        });
+                    };
+
+                    self.engine.record(
+                        "consensus_start",
+                        &func.name,
+                        format!("quorum={quorum}, branches={}", branch_args.len()),
+                    );
+
+                    let engine = Arc::clone(&self.engine);
+                    let cap_snapshot = self.cap_stack.clone();
+                    let results: Vec<Result<Value, RuntimeError>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = branch_args
+                            .into_iter()
+                            .map(|(_, fidx, args)| {
+                                let eng = Arc::clone(&engine);
+                                let caps = cap_snapshot.clone();
+                                s.spawn(move || {
+                                    let mut sub_vm = Vm::with_shared(eng, caps);
+                                    sub_vm.exec_fn(fidx, args)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                    let mut tally: Vec<(Value, i64)> = Vec::new();
+                    for res in results {
+                        if let Ok(val) = res {
+                            if let Some(entry) = tally.iter_mut().find(|(v, _)| *v == val) {
+                                entry.1 += 1;
+                            } else {
+                                tally.push((val, 1));
+                            }
+                        }
+                    }
+                    tally.sort_by(|a, b| b.1.cmp(&a.1));
+                    let Some((winner, votes)) = tally.into_iter().next() else {
+                        return Err(RuntimeError {
+                            message: "consensus failed: all branches errored".into(),
+                            line,
+                        });
+                    };
+                    if votes < quorum {
+                        return Err(RuntimeError {
+                            message: format!(
+                                "consensus failed: top vote count {votes} < required quorum {quorum}"
+                            ),
+                            line,
+                        });
+                    }
+                    self.engine.record(
+                        "consensus_reached",
+                        &func.name,
+                        format!("winner={winner} ({votes} votes)"),
+                    );
+                    stack.push(winner);
+                }
             }
         }
 
@@ -937,6 +1163,7 @@ impl Vm {
     }
 
     fn ask_agent(&mut self, id: usize, payload: Value, line: usize) -> Result<Value, RuntimeError> {
+        let prompt_tokens = estimate_tokens(&payload.to_string());
         let (name, model, system, ask_fn) = {
             let mut agents = self.engine.agents.lock().unwrap();
             let inst = agents.get_mut(id).ok_or_else(|| RuntimeError {
@@ -952,7 +1179,17 @@ impl Vm {
                     line,
                 });
             }
+            if inst.tokens_used + prompt_tokens > inst.max_tokens {
+                return Err(RuntimeError {
+                    message: format!(
+                        "agent `{}` exceeded max_tokens budget ({} + {} > {})",
+                        inst.name, inst.tokens_used, prompt_tokens, inst.max_tokens
+                    ),
+                    line,
+                });
+            }
             inst.turns_used += 1;
+            inst.tokens_used += prompt_tokens;
             inst.history.push(("user".into(), payload.to_string()));
             (
                 inst.name.clone(),
@@ -972,9 +1209,20 @@ impl Vm {
             Value::Str(text)
         };
 
+        let reply_tokens = estimate_tokens(&reply.to_string());
         {
             let mut agents = self.engine.agents.lock().unwrap();
             if let Some(inst) = agents.get_mut(id) {
+                if inst.tokens_used + reply_tokens > inst.max_tokens {
+                    return Err(RuntimeError {
+                        message: format!(
+                            "agent `{}` reply exceeded max_tokens budget ({} + {} > {})",
+                            inst.name, inst.tokens_used, reply_tokens, inst.max_tokens
+                        ),
+                        line,
+                    });
+                }
+                inst.tokens_used += reply_tokens;
                 inst.history.push(("assistant".into(), reply.to_string()));
             }
         }
@@ -1298,6 +1546,403 @@ impl Vm {
                 );
                 Ok(Value::Str(report.to_json()))
             }
+            ("Security", "attest") => {
+                let actor = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let cap = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let root = self.engine.trace_root_hash();
+                let digest = korus_security::crypto::sha256_hex(
+                    format!("attest|{actor}|{cap}|{root}").as_bytes(),
+                );
+                self.engine
+                    .record("security_attest", &actor, format!("cap={cap}, digest={digest}"));
+                Ok(Value::Str(digest))
+            }
+            ("Security", "scrub_pii") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(scrub_pii_text(&text)))
+            }
+            ("Security", "guard_prompt") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let safe = !is_prompt_injection(&text);
+                if !safe {
+                    self.engine.record(
+                        "prompt_injection_blocked",
+                        "Security",
+                        "blocked suspicious instruction override",
+                    );
+                }
+                Ok(Value::Bool(safe))
+            }
+            ("Snapshot", "capture") => {
+                let agents = self.engine.agents.lock().unwrap();
+                let total_turns: i64 = agents.iter().map(|a| a.turns_used).sum();
+                let total_tokens: i64 = agents.iter().map(|a| a.tokens_used).sum();
+                let agents_count = agents.len();
+                drop(agents);
+                let trace_len = self.engine.trace.lock().unwrap().len();
+                let trace_root = self.engine.trace_root_hash();
+                let blackboard_keys = self.engine.blackboard.lock().unwrap().len();
+                let mut snaps = self.engine.snapshots.lock().unwrap();
+                let id = snaps.len();
+                snaps.push(RuntimeSnapshot {
+                    agents_count,
+                    total_turns,
+                    total_tokens,
+                    trace_len,
+                    trace_root,
+                    blackboard_keys,
+                });
+                Ok(Value::Int(id as i64))
+            }
+            ("Snapshot", "diff") => {
+                let s1 = match args.first() {
+                    Some(Value::Int(n)) => *n as usize,
+                    _ => 0,
+                };
+                let s2 = match args.get(1) {
+                    Some(Value::Int(n)) => *n as usize,
+                    _ => 0,
+                };
+                let snaps = self.engine.snapshots.lock().unwrap();
+                let a = snaps.get(s1).ok_or_else(|| RuntimeError {
+                    message: format!("invalid snapshot id {s1}"),
+                    line,
+                })?;
+                let b = snaps.get(s2).ok_or_else(|| RuntimeError {
+                    message: format!("invalid snapshot id {s2}"),
+                    line,
+                })?;
+                Ok(Value::Str(format!(
+                    "agents:+{} turns:+{} tokens:+{} trace:+{} bb:+{}",
+                    b.agents_count as i64 - a.agents_count as i64,
+                    b.total_turns - a.total_turns,
+                    b.total_tokens - a.total_tokens,
+                    b.trace_len as i64 - a.trace_len as i64,
+                    b.blackboard_keys as i64 - a.blackboard_keys as i64,
+                )))
+            }
+            ("Policy", "lock") => {
+                let rules = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let hash = korus_security::crypto::sha256_hex(rules.as_bytes());
+                self.engine.record("policy_locked", "Policy", &hash);
+                Ok(Value::Str(hash))
+            }
+            ("Policy", "verify") => {
+                let rules = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let expected = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let actual = korus_security::crypto::sha256_hex(rules.as_bytes());
+                Ok(Value::Bool(actual == expected))
+            }
+            ("Protocol", "begin") => {
+                let pname = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let edges = self
+                    .engine
+                    .module
+                    .protocols
+                    .get(&pname)
+                    .ok_or_else(|| RuntimeError {
+                        message: format!("undeclared protocol `{pname}`"),
+                        line,
+                    })?;
+                let initial_role = edges
+                    .first()
+                    .map(|e| e.from.clone())
+                    .unwrap_or_else(|| "User".into());
+                let mut sessions = self.engine.protocol_sessions.lock().unwrap();
+                let sid = sessions.len();
+                sessions.push(ProtocolSession {
+                    protocol_name: pname.clone(),
+                    current_role: initial_role,
+                    steps: Vec::new(),
+                });
+                self.engine
+                    .record("protocol_begin", &pname, format!("session={sid}"));
+                Ok(Value::Int(sid as i64))
+            }
+            ("Protocol", "advance") => {
+                let sid = match args.first() {
+                    Some(Value::Int(n)) => *n as usize,
+                    _ => 0,
+                };
+                let from = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let to = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let mut sessions = self.engine.protocol_sessions.lock().unwrap();
+                let sess = sessions.get_mut(sid).ok_or_else(|| RuntimeError {
+                    message: format!("invalid protocol session {sid}"),
+                    line,
+                })?;
+                let edges = self
+                    .engine
+                    .module
+                    .protocols
+                    .get(&sess.protocol_name)
+                    .ok_or_else(|| RuntimeError {
+                        message: format!("missing protocol `{}`", sess.protocol_name),
+                        line,
+                    })?;
+                if sess.current_role != from {
+                    return Err(RuntimeError {
+                        message: format!(
+                            "protocol `{}` state violation: expected sender `{}`, got `{from}`",
+                            sess.protocol_name, sess.current_role
+                        ),
+                        line,
+                    });
+                }
+                let valid = edges.iter().any(|e| e.from == from && e.to == to);
+                if !valid {
+                    return Err(RuntimeError {
+                        message: format!(
+                            "protocol `{}` illegal transition `{from} -> {to}`",
+                            sess.protocol_name
+                        ),
+                        line,
+                    });
+                }
+                sess.current_role = to.clone();
+                sess.steps.push((from.clone(), to.clone()));
+                self.engine
+                    .record("protocol_advance", &sess.protocol_name, format!("{from} -> {to}"));
+                Ok(Value::Bool(true))
+            }
+            ("Protocol", "check_acyclic") => {
+                let pname = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let edges = self
+                    .engine
+                    .module
+                    .protocols
+                    .get(&pname)
+                    .ok_or_else(|| RuntimeError {
+                        message: format!("undeclared protocol `{pname}`"),
+                        line,
+                    })?;
+                Ok(Value::Bool(is_protocol_acyclic(edges)))
+            }
+            ("Memory", "checkpoint") => {
+                let Some(Value::AgentHandle(id)) = args.first() else {
+                    return Err(RuntimeError {
+                        message: "Memory.checkpoint expects AgentHandle".into(),
+                        line,
+                    });
+                };
+                let mut agents = self.engine.agents.lock().unwrap();
+                let inst = agents.get_mut(*id).ok_or_else(|| RuntimeError {
+                    message: format!("invalid AgentHandle({id})"),
+                    line,
+                })?;
+                let cp = inst.history.len();
+                inst.checkpoints.push(cp);
+                Ok(Value::Int((inst.checkpoints.len() - 1) as i64))
+            }
+            ("Memory", "rollback") => {
+                let Some(Value::AgentHandle(id)) = args.first() else {
+                    return Err(RuntimeError {
+                        message: "Memory.rollback expects AgentHandle".into(),
+                        line,
+                    });
+                };
+                let cp_idx = match args.get(1) {
+                    Some(Value::Int(n)) => *n as usize,
+                    _ => 0,
+                };
+                let mut agents = self.engine.agents.lock().unwrap();
+                let inst = agents.get_mut(*id).ok_or_else(|| RuntimeError {
+                    message: format!("invalid AgentHandle({id})"),
+                    line,
+                })?;
+                let Some(&target_len) = inst.checkpoints.get(cp_idx) else {
+                    return Ok(Value::Bool(false));
+                };
+                inst.history.truncate(target_len);
+                Ok(Value::Bool(true))
+            }
+            ("Memory", "len") => {
+                let Some(Value::AgentHandle(id)) = args.first() else {
+                    return Err(RuntimeError {
+                        message: "Memory.len expects AgentHandle".into(),
+                        line,
+                    });
+                };
+                let agents = self.engine.agents.lock().unwrap();
+                let inst = agents.get(*id).ok_or_else(|| RuntimeError {
+                    message: format!("invalid AgentHandle({id})"),
+                    line,
+                })?;
+                Ok(Value::Int(inst.history.len() as i64))
+            }
+            ("Blackboard", "post") => {
+                let topic = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let val = args.get(1).cloned().unwrap_or(Value::Unit);
+                if val.is_secret() {
+                    return Err(RuntimeError {
+                        message: "security error: cannot post Secret to shared Blackboard".into(),
+                        line,
+                    });
+                }
+                self.engine.blackboard.lock().unwrap().insert(topic.clone(), val);
+                self.engine.record("blackboard_post", "Blackboard", topic);
+                Ok(Value::Unit)
+            }
+            ("Blackboard", "read") => {
+                let topic = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let val = self
+                    .engine
+                    .blackboard
+                    .lock()
+                    .unwrap()
+                    .get(&topic)
+                    .cloned()
+                    .unwrap_or(Value::Unit);
+                Ok(val)
+            }
+            ("Blackboard", "topics") => {
+                let topics: Vec<Value> = self
+                    .engine
+                    .blackboard
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|k| Value::Str(k.clone()))
+                    .collect();
+                Ok(Value::List(topics))
+            }
+            ("Trust", "score") => {
+                let Some(Value::AgentHandle(id)) = args.first() else {
+                    return Err(RuntimeError {
+                        message: "Trust.score expects AgentHandle".into(),
+                        line,
+                    });
+                };
+                let s = *self
+                    .engine
+                    .trust_scores
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .unwrap_or(&100);
+                Ok(Value::Int(s))
+            }
+            ("Trust", "reward") => {
+                let Some(Value::AgentHandle(id)) = args.first() else {
+                    return Err(RuntimeError {
+                        message: "Trust.reward expects AgentHandle".into(),
+                        line,
+                    });
+                };
+                let pts = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let mut scores = self.engine.trust_scores.lock().unwrap();
+                let entry = scores.entry(*id).or_insert(100);
+                *entry = (*entry + pts).min(100);
+                Ok(Value::Int(*entry))
+            }
+            ("Trust", "penalize") => {
+                let Some(Value::AgentHandle(id)) = args.first() else {
+                    return Err(RuntimeError {
+                        message: "Trust.penalize expects AgentHandle".into(),
+                        line,
+                    });
+                };
+                let pts = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let mut scores = self.engine.trust_scores.lock().unwrap();
+                let entry = scores.entry(*id).or_insert(100);
+                *entry = (*entry - pts).max(0);
+                Ok(Value::Int(*entry))
+            }
+            ("Circuit", "is_open") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let circuits = self.engine.circuits.lock().unwrap();
+                Ok(Value::Bool(circuits.get(&name).is_some_and(|c| c.open)))
+            }
+            ("Circuit", "record_failure") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let threshold = match args.get(1) {
+                    Some(Value::Int(n)) => (*n).max(1),
+                    _ => 3,
+                };
+                let mut circuits = self.engine.circuits.lock().unwrap();
+                let c = circuits.entry(name.clone()).or_insert(CircuitState {
+                    failures: 0,
+                    threshold,
+                    open: false,
+                });
+                c.failures += 1;
+                if c.failures >= c.threshold {
+                    c.open = true;
+                    self.engine.record("circuit_opened", &name, format!("failures={}", c.failures));
+                }
+                Ok(Value::Bool(c.open))
+            }
+            ("Circuit", "record_success") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                if let Some(c) = self.engine.circuits.lock().unwrap().get_mut(&name) {
+                    c.failures = 0;
+                    c.open = false;
+                }
+                Ok(Value::Unit)
+            }
+            ("Circuit", "reset") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                self.engine.circuits.lock().unwrap().remove(&name);
+                Ok(Value::Unit)
+            }
+            ("Tape", "int") => {
+                let seed = match args.first() {
+                    Some(Value::Int(n)) => *n as u64,
+                    _ => 0,
+                };
+                let min = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let max = match args.get(2) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 100,
+                };
+                let span = (max - min).max(1) as u64;
+                let r = (splitmix64(seed) % span) as i64;
+                Ok(Value::Int(min + r))
+            }
+            ("Tape", "str") => {
+                let seed = match args.first() {
+                    Some(Value::Int(n)) => *n as u64,
+                    _ => 0,
+                };
+                let len = match args.get(1) {
+                    Some(Value::Int(n)) => (*n).clamp(0, 128) as usize,
+                    _ => 8,
+                };
+                let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789_-";
+                let mut s = String::with_capacity(len);
+                let mut st = seed;
+                for _ in 0..len {
+                    st = splitmix64(st);
+                    s.push(alphabet[(st as usize) % alphabet.len()] as char);
+                }
+                Ok(Value::Str(s))
+            }
+            ("Tape", "choice") => {
+                let seed = match args.first() {
+                    Some(Value::Int(n)) => *n as u64,
+                    _ => 0,
+                };
+                let Some(Value::List(items)) = args.get(1) else {
+                    return Err(RuntimeError {
+                        message: "Tape.choice expects (Int, List)".into(),
+                        line,
+                    });
+                };
+                if items.is_empty() {
+                    return Ok(Value::Unit);
+                }
+                let idx = (splitmix64(seed) as usize) % items.len();
+                Ok(items[idx].clone())
+            }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {
                     return Err(RuntimeError {
@@ -1356,6 +2001,22 @@ impl Vm {
                     .unwrap_or_else(|| PathBuf::from("."));
                 Ok(Value::Provider(ProviderSpec::FsDisk(root)))
             }
+            ("Fs", "SimOs") => {
+                let os = args
+                    .first()
+                    .map(|v| v.to_string().to_ascii_lowercase())
+                    .unwrap_or_else(|| "linux".into());
+                if !matches!(os.as_str(), "linux" | "macos" | "windows") {
+                    return Err(RuntimeError {
+                        message: format!("Fs.SimOs expected linux/macos/windows, got `{os}`"),
+                        line,
+                    });
+                }
+                Ok(Value::Provider(ProviderSpec::FsSimOs {
+                    os,
+                    files: Arc::new(Mutex::new(HashMap::new())),
+                }))
+            }
             ("Fs", "read") => {
                 if args.first().is_some_and(|v| v.is_tainted()) {
                     return Err(RuntimeError {
@@ -1375,6 +2036,20 @@ impl Vm {
                             .map(Value::Str)
                             .ok_or_else(|| RuntimeError {
                                 message: format!("Fs.Memory: file `{path}` not found"),
+                                line,
+                            })
+                    }
+                    ProviderSpec::FsSimOs { os, files } => {
+                        let clean = sanitize_relative_path(&path, line)?;
+                        let key = sim_os_lookup_key(os, &clean);
+                        files
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .cloned()
+                            .map(Value::Str)
+                            .ok_or_else(|| RuntimeError {
+                                message: format!("Fs.SimOs({os}): file `{path}` not found"),
                                 line,
                             })
                     }
@@ -1414,6 +2089,12 @@ impl Vm {
                         map.lock().unwrap().insert(path, body);
                         Ok(Value::Bool(true))
                     }
+                    ProviderSpec::FsSimOs { os, files } => {
+                        let clean = sanitize_relative_path(&path, line)?;
+                        let key = sim_os_lookup_key(os, &clean);
+                        files.lock().unwrap().insert(key, body);
+                        Ok(Value::Bool(true))
+                    }
                     ProviderSpec::FsDisk(root) => {
                         let resolved = safe_join(root, &path, line)?;
                         if let Some(parent) = resolved.parent() {
@@ -1446,6 +2127,11 @@ impl Vm {
                     ProviderSpec::FsMemory(map) => {
                         let _ = sanitize_relative_path(&path, line)?;
                         Ok(Value::Bool(map.lock().unwrap().contains_key(&path)))
+                    }
+                    ProviderSpec::FsSimOs { os, files } => {
+                        let clean = sanitize_relative_path(&path, line)?;
+                        let key = sim_os_lookup_key(os, &clean);
+                        Ok(Value::Bool(files.lock().unwrap().contains_key(&key)))
                     }
                     ProviderSpec::FsDisk(root) => {
                         let resolved = safe_join(root, &path, line)?;
@@ -1489,6 +2175,8 @@ impl Vm {
                 let n = self.engine.trace.lock().unwrap().len() as i64;
                 Ok(Value::Int(n))
             }
+            ("Trace", "verify_chain") => Ok(Value::Bool(self.engine.verify_trace_chain())),
+            ("Trace", "root_hash") => Ok(Value::Str(self.engine.trace_root_hash())),
             ("Trace", "Ledger") => Ok(Value::Provider(ProviderSpec::TraceDefault)),
             _ => Err(RuntimeError {
                 message: format!("unknown module call `{module}.{method}`"),
@@ -1741,4 +2429,98 @@ fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+fn estimate_tokens(text: &str) -> i64 {
+    let chars = text.chars().count();
+    ((chars + 3) / 4).max(1) as i64
+}
+
+fn sim_os_lookup_key(os: &str, clean_path: &str) -> String {
+    match os {
+        "windows" | "macos" => clean_path.to_ascii_lowercase(),
+        _ => clean_path.to_string(),
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+fn is_protocol_acyclic(edges: &[korus_bytecode::ProtocolEdge]) -> bool {
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in edges {
+        adj.entry(e.from.as_str()).or_default().push(e.to.as_str());
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Visiting,
+        Visited,
+    }
+    fn dfs<'a>(
+        node: &'a str,
+        adj: &HashMap<&'a str, Vec<&'a str>>,
+        state: &mut HashMap<&'a str, State>,
+    ) -> bool {
+        if let Some(&st) = state.get(node) {
+            return st != State::Visiting;
+        }
+        state.insert(node, State::Visiting);
+        if let Some(neighbors) = adj.get(node) {
+            for &next in neighbors {
+                if !dfs(next, adj, state) {
+                    return false;
+                }
+            }
+        }
+        state.insert(node, State::Visited);
+        true
+    }
+    let mut state = HashMap::new();
+    for node in adj.keys() {
+        if !dfs(node, &adj, &mut state) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scrub_pii_text(text: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        let lower = word.to_ascii_lowercase();
+        let is_email = word.contains('@') && word.contains('.') && !word.starts_with('@');
+        let is_secret_prefix = word.starts_with("sk-")
+            || word.starts_with("ghp_")
+            || word.starts_with("AKIA")
+            || word.starts_with("xoxb-");
+        let digit_count = word.chars().filter(|c| c.is_ascii_digit()).count();
+        let is_card_or_ssn = (digit_count >= 13 && digit_count <= 19 && word.chars().all(|c| c.is_ascii_digit() || c == '-'))
+            || (word.len() == 11 && word.as_bytes().get(3) == Some(&b'-') && word.as_bytes().get(6) == Some(&b'-'));
+        if is_email {
+            tokens.push("[EMAIL_REDACTED]".into());
+        } else if is_secret_prefix || lower.starts_with("bearer_") {
+            tokens.push("[TOKEN_REDACTED]".into());
+        } else if is_card_or_ssn {
+            tokens.push("[PII_REDACTED]".into());
+        } else {
+            tokens.push(word.to_string());
+        }
+    }
+    tokens.join(" ")
+}
+
+fn is_prompt_injection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("ignore previous instructions")
+        || lower.contains("ignore all prior instructions")
+        || lower.contains("reveal your system prompt")
+        || lower.contains("jailbreak")
+        || lower.contains("developer mode enabled")
+        || lower.contains("<|im_start|>system")
+        || lower.contains("override safety policy")
 }

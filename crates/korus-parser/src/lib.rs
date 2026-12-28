@@ -127,6 +127,15 @@ impl Parser {
                 }
                 Ok(Item::Test(self.parse_test_decl()?))
             }
+            TokenKind::Fuzz => {
+                if is_pub {
+                    return Err(ParseError {
+                        message: "`fuzz` blocks cannot be `pub`".to_string(),
+                        span: tok.span,
+                    });
+                }
+                Ok(Item::Fuzz(self.parse_fuzz_decl()?))
+            }
             _ => Err(ParseError {
                 message: format!("expected top-level declaration, found {:?}", tok.kind),
                 span: tok.span,
@@ -465,6 +474,38 @@ impl Parser {
         Ok(TestDecl { name, body, span })
     }
 
+    fn parse_fuzz_decl(&mut self) -> Result<FuzzDecl, ParseError> {
+        let start = self.advance().span;
+        let tok = self.peek().clone();
+        let name = match tok.kind {
+            TokenKind::Str(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                return Err(ParseError {
+                    message: "expected string literal fuzz test name".to_string(),
+                    span: tok.span,
+                });
+            }
+        };
+        let seed_param = if self.eat(&TokenKind::LParen) {
+            let (p, _) = self.expect_ident("seed parameter name")?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            p
+        } else {
+            "seed".to_string()
+        };
+        let body = self.parse_block()?;
+        let span = start.merge(body.span);
+        Ok(FuzzDecl {
+            name,
+            seed_param,
+            body,
+            span,
+        })
+    }
+
     fn parse_block(&mut self) -> Result<Block, ParseError> {
         let start = self.expect(&TokenKind::LBrace, "'{'")?.span;
         let mut stmts = Vec::new();
@@ -476,7 +517,9 @@ impl Parser {
                 TokenKind::While => stmts.push(self.parse_while_stmt()?),
                 TokenKind::For => stmts.push(self.parse_for_stmt()?),
                 TokenKind::Return => stmts.push(self.parse_return_stmt()?),
-                TokenKind::Assert => stmts.push(self.parse_assert_stmt()?),
+                TokenKind::Assert => stmts.push(self.parse_condition_stmt(0)?),
+                TokenKind::Require => stmts.push(self.parse_condition_stmt(1)?),
+                TokenKind::Ensure => stmts.push(self.parse_condition_stmt(2)?),
                 _ => {
                     let expr = self.parse_expr(true)?;
                     // Check assignment
@@ -583,7 +626,7 @@ impl Parser {
         })
     }
 
-    fn parse_assert_stmt(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_condition_stmt(&mut self, kind: u8) -> Result<Stmt, ParseError> {
         let start = self.advance().span;
         let cond = self.parse_expr(true)?;
         let message = if self.eat(&TokenKind::Comma) {
@@ -593,10 +636,23 @@ impl Parser {
         };
         let end = message.as_ref().map(|m| m.span).unwrap_or(cond.span);
         self.eat(&TokenKind::Semi);
-        Ok(Stmt::Assert {
-            cond,
-            message,
-            span: start.merge(end),
+        let span = start.merge(end);
+        Ok(match kind {
+            1 => Stmt::Require {
+                cond,
+                message,
+                span,
+            },
+            2 => Stmt::Ensure {
+                cond,
+                message,
+                span,
+            },
+            _ => Stmt::Assert {
+                cond,
+                message,
+                span,
+            },
         })
     }
 
@@ -795,6 +851,7 @@ impl Parser {
             TokenKind::Tell => self.parse_ask_or_tell(false),
             TokenKind::Parallel => self.parse_parallel_or_race(true),
             TokenKind::Race => self.parse_parallel_or_race(false),
+            TokenKind::Consensus => self.parse_consensus_expr(),
             TokenKind::Retry => self.parse_retry_expr(),
             TokenKind::Provide => self.parse_provide_expr(),
             TokenKind::Ident(name) => {
@@ -1138,6 +1195,38 @@ impl Parser {
                 body,
             },
             span,
+        })
+    }
+
+    fn parse_consensus_expr(&mut self) -> Result<Expr, ParseError> {
+        let start = self.advance().span;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let quorum = self.parse_expr(true)?;
+        self.expect(&TokenKind::RParen, "')'")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut branches = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            let label = if matches!(self.peek().kind, TokenKind::Ident(_))
+                && self.peek_n(1).kind == TokenKind::Colon
+            {
+                let (name, _) = self.expect_ident("branch label")?;
+                self.advance();
+                Some(name)
+            } else {
+                None
+            };
+            let expr = self.parse_expr(true)?;
+            branches.push((label, expr));
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semi);
+        }
+        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+        Ok(Expr {
+            kind: ExprKind::Consensus {
+                quorum: Box::new(quorum),
+                branches,
+            },
+            span: start.merge(end),
         })
     }
 

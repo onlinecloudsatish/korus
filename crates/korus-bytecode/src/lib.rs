@@ -1,4 +1,5 @@
 use korus_ast::*;
+pub use korus_ast::ProtocolEdge;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -54,6 +55,7 @@ pub enum Op {
     CallModule(String, String, usize),
     Return,
     Assert(bool),
+    ContractCheck(String, bool),
 
     SpawnAgent(String, usize),
     AskAgent,
@@ -65,6 +67,9 @@ pub enum Op {
         is_named: bool,
     },
     RunRace {
+        branches: Vec<(Option<String>, usize, usize)>,
+    },
+    RunConsensus {
         branches: Vec<(Option<String>, usize, usize)>,
     },
     RunRetry {
@@ -103,6 +108,7 @@ pub struct CompiledModule {
     pub agents: HashMap<String, CompiledAgent>,
     pub protocols: HashMap<String, Vec<ProtocolEdge>>,
     pub tests: Vec<(String, usize)>,
+    pub fuzz_tests: Vec<(String, usize)>,
     pub enums: HashSet<String>,
 }
 
@@ -252,6 +258,7 @@ pub fn compile_program(program: &Program) -> Result<CompiledModule, CompileError
             agents: HashMap::new(),
             protocols: HashMap::new(),
             tests: Vec::new(),
+            fuzz_tests: Vec::new(),
             enums: HashSet::new(),
         },
         builtins: HashSet::from([
@@ -299,7 +306,7 @@ pub fn compile_program(program: &Program) -> Result<CompiledModule, CompileError
         }
     }
 
-    // Pass 2: compile functions, workflows, tools, agents, tests
+    // Pass 2: compile functions, workflows, tools, agents, tests, fuzz tests
     for item in &program.items {
         match item {
             Item::Fn(f) | Item::Workflow(f) => {
@@ -329,6 +336,10 @@ pub fn compile_program(program: &Program) -> Result<CompiledModule, CompileError
             Item::Test(t) => {
                 let idx = compiler.compile_test(t)?;
                 compiler.module.tests.push((t.name.clone(), idx));
+            }
+            Item::Fuzz(fz) => {
+                let idx = compiler.compile_fuzz(fz)?;
+                compiler.module.fuzz_tests.push((fz.name.clone(), idx));
             }
             _ => {}
         }
@@ -373,6 +384,14 @@ impl Compiler {
         let mut fb = FnBuilder::new(format!("test::{}", t.name), 0, true);
         self.compile_block(&mut fb, &t.body, true)?;
         fb.emit(Op::Return, t.span.line);
+        Ok(self.alloc_synth_fn(fb.finish()))
+    }
+
+    fn compile_fuzz(&mut self, fz: &FuzzDecl) -> Result<usize, CompileError> {
+        let mut fb = FnBuilder::new(format!("fuzz::{}", fz.name), 1, true);
+        fb.alloc_local(fz.seed_param.clone());
+        self.compile_block(&mut fb, &fz.body, true)?;
+        fb.emit(Op::Return, fz.span.line);
         Ok(self.alloc_synth_fn(fb.finish()))
     }
 
@@ -564,6 +583,34 @@ impl Compiler {
                     false
                 };
                 fb.emit(Op::Assert(has_msg), span.line);
+            }
+            Stmt::Require {
+                cond,
+                message,
+                span,
+            } => {
+                self.compile_expr(fb, cond)?;
+                let has_msg = if let Some(m) = message {
+                    self.compile_expr(fb, m)?;
+                    true
+                } else {
+                    false
+                };
+                fb.emit(Op::ContractCheck("require".into(), has_msg), span.line);
+            }
+            Stmt::Ensure {
+                cond,
+                message,
+                span,
+            } => {
+                self.compile_expr(fb, cond)?;
+                let has_msg = if let Some(m) = message {
+                    self.compile_expr(fb, m)?;
+                    true
+                } else {
+                    false
+                };
+                fb.emit(Op::ContractCheck("ensure".into(), has_msg), span.line);
             }
             Stmt::Expr { expr, span } => {
                 self.compile_expr(fb, expr)?;
@@ -886,6 +933,25 @@ impl Compiler {
                     Op::RunRetry {
                         body_fn: fidx,
                         capture_count: cap_count,
+                    },
+                    line,
+                );
+            }
+            ExprKind::Consensus { quorum, branches } => {
+                let captures = fb.all_visible_locals();
+                let cap_count = captures.len();
+                self.compile_expr(fb, quorum)?;
+                let mut compiled_branches = Vec::with_capacity(branches.len());
+                for (label, br_expr) in branches {
+                    for (_, slot) in &captures {
+                        fb.emit(Op::LoadLocal(*slot), line);
+                    }
+                    let fidx = self.compile_captured_expr(br_expr, &captures)?;
+                    compiled_branches.push((label.clone(), fidx, cap_count));
+                }
+                fb.emit(
+                    Op::RunConsensus {
+                        branches: compiled_branches,
                     },
                     line,
                 );

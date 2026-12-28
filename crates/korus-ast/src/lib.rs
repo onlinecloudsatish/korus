@@ -16,6 +16,7 @@ pub enum Item {
     Agent(AgentDecl),
     Tool(ToolDecl),
     Test(TestDecl),
+    Fuzz(FuzzDecl),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +154,14 @@ pub struct TestDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct FuzzDecl {
+    pub name: String,
+    pub seed_param: String,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub tail: Option<Box<Expr>>,
@@ -190,6 +199,16 @@ pub enum Stmt {
         span: Span,
     },
     Assert {
+        cond: Expr,
+        message: Option<Expr>,
+        span: Span,
+    },
+    Require {
+        cond: Expr,
+        message: Option<Expr>,
+        span: Span,
+    },
+    Ensure {
         cond: Expr,
         message: Option<Expr>,
         span: Span,
@@ -346,6 +365,10 @@ pub enum ExprKind {
     Retry {
         attempts: Box<Expr>,
         body: Block,
+    },
+    Consensus {
+        quorum: Box<Expr>,
+        branches: Vec<(Option<String>, Expr)>,
     },
     Provide {
         bindings: Vec<ProvideBinding>,

@@ -20,7 +20,10 @@ fn main() {
         "check" => cmd_check(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "test" => cmd_test(&args[2..]),
+        "fuzz" => cmd_fuzz(&args[2..]),
         "audit" => cmd_audit(&args[2..]),
+        "simulate" => cmd_simulate(&args[2..]),
+        "trace-view" => cmd_trace_view(&args[2..]),
         "disasm" => cmd_disasm(&args[2..]),
         "new" => cmd_new(&args[2..]),
         "repl" => cmd_repl(),
@@ -44,12 +47,16 @@ fn print_help() {
         "korus 0.1.0 — Typed Effect & Protocol Language for Agent Orchestration\n\
          \n\
          USAGE:\n\
-           korus check <file_or_dir>              Type, capability, and protocol check\n\
+           korus check <file_or_dir> [--cache]    Type, capability, and protocol check\n\
            korus run <file.kor> [--fn NAME] [--trace OUT.json]\n\
                                                   Compile and execute workflow/main\n\
            korus test <file_or_dir>               Run all Korus `test` blocks\n\
-           korus audit <path> [--os linux,macos,windows|all] [--proof OUT.json] [--strict]\n\
+           korus fuzz <file_or_dir> [--runs N]    Run property-based fuzz tests with shrinking\n\
+           korus audit <path> [--os linux,macos,windows|all] [--format human|json|sarif|md] [--proof OUT] [--strict]\n\
                                                   Scan project for cross-OS loopholes & generate proofs\n\
+           korus simulate <file.kor> --os <linux|macos|windows> [--fn NAME]\n\
+                                                  Run workflow inside simulated OS filesystem\n\
+           korus trace-view <trace.json>          Verify SHA-256 trace chain & render sequence diagram\n\
            korus disasm <file.kor>                Print compiled VM bytecode\n\
            korus new <project_dir>                Scaffold a new Korus project\n\
            korus repl                             Interactive Korus agent shell\n\
@@ -98,7 +105,16 @@ fn compile_file(path: &Path) -> Result<CompiledModule, String> {
 }
 
 fn cmd_check(args: &[String]) -> i32 {
-    let target = args.first().map(Path::new).unwrap_or_else(|| Path::new("."));
+    let mut target_str = ".".to_string();
+    let mut use_cache = false;
+    for a in args {
+        if a == "--cache" {
+            use_cache = true;
+        } else if !a.starts_with('-') {
+            target_str = a.clone();
+        }
+    }
+    let target = Path::new(&target_str);
     let files = match collect_kor_files(target) {
         Ok(f) => f,
         Err(e) => {
@@ -110,18 +126,41 @@ fn cmd_check(args: &[String]) -> i32 {
         eprintln!("no .kor files found in {}", target.display());
         return 1;
     }
+
+    let cache_path = env::temp_dir().join("korus_check_cache.tsv");
+    let mut cache_map = std::collections::BTreeMap::<String, String>::new();
+    if use_cache {
+        if let Ok(raw) = fs::read_to_string(&cache_path) {
+            for line in raw.lines() {
+                if let Some((k, v)) = line.split_once('\t') {
+                    cache_map.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+
     let start = Instant::now();
     let mut failed = false;
     for f in &files {
+        let abs = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        let key = abs.display().to_string();
+        let src_bytes = fs::read(f).unwrap_or_default();
+        let hash = korus_security::crypto::sha256_hex(&src_bytes);
+        if use_cache && cache_map.get(&key) == Some(&hash) {
+            println!("CACHE {} (unchanged)", f.display());
+            continue;
+        }
         match compile_file(f) {
             Ok(module) => {
+                cache_map.insert(key, hash);
                 println!(
-                    "OK   {} (fns={}, agents={}, protocols={}, tests={})",
+                    "OK   {} (fns={}, agents={}, protocols={}, tests={}, fuzz={})",
                     f.display(),
                     module.functions.len(),
                     module.agents.len(),
                     module.protocols.len(),
-                    module.tests.len()
+                    module.tests.len(),
+                    module.fuzz_tests.len()
                 );
             }
             Err(e) => {
@@ -129,6 +168,13 @@ fn cmd_check(args: &[String]) -> i32 {
                 failed = true;
             }
         }
+    }
+    if use_cache && !failed {
+        let mut out = String::new();
+        for (k, v) in &cache_map {
+            out.push_str(&format!("{k}\t{v}\n"));
+        }
+        let _ = fs::write(&cache_path, out);
     }
     println!(
         "Checked {} file(s) in {:.2}ms",
@@ -385,6 +431,7 @@ fn cmd_audit(args: &[String]) -> i32 {
     let mut target = ".".to_string();
     let mut os_spec = "all".to_string();
     let mut proof_out: Option<String> = None;
+    let mut format = "human".to_string();
     let mut strict = false;
     let mut i = 0;
     while i < args.len() {
@@ -395,6 +442,10 @@ fn cmd_audit(args: &[String]) -> i32 {
             }
             "--proof" if i + 1 < args.len() => {
                 proof_out = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--format" if i + 1 < args.len() => {
+                format = args[i + 1].to_ascii_lowercase();
                 i += 2;
             }
             "--strict" => {
@@ -428,10 +479,24 @@ fn cmd_audit(args: &[String]) -> i32 {
         }
     };
 
-    println!("{}", report.format_human());
+    let rendered = match format.as_str() {
+        "json" => report.to_json(),
+        "sarif" => report.to_sarif(),
+        "md" | "markdown" => report.to_markdown(),
+        _ => report.format_human(),
+    };
+    println!("{rendered}");
+
     if let Some(p) = proof_out {
-        if let Err(e) = fs::write(&p, report.to_json()) {
-            eprintln!("failed to write proof JSON to {p}: {e}");
+        let out_payload = if p.ends_with(".sarif") || format == "sarif" {
+            report.to_sarif()
+        } else if p.ends_with(".md") || format == "md" {
+            report.to_markdown()
+        } else {
+            report.to_json()
+        };
+        if let Err(e) = fs::write(&p, out_payload) {
+            eprintln!("failed to write proof to {p}: {e}");
             return 1;
         }
         println!("Proof report saved to {p}");
@@ -442,4 +507,220 @@ fn cmd_audit(args: &[String]) -> i32 {
     } else {
         0
     }
+}
+
+fn cmd_fuzz(args: &[String]) -> i32 {
+    let mut target = ".".to_string();
+    let mut runs = 100usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--runs" if i + 1 < args.len() => {
+                runs = args[i + 1].parse().unwrap_or(100);
+                i += 2;
+            }
+            p if !p.starts_with('-') => {
+                target = p.to_string();
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown fuzz flag `{other}`");
+                return 1;
+            }
+        }
+    }
+    let files = match collect_kor_files(Path::new(&target)) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for f in &files {
+        let module = match compile_file(f) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("COMPILE FAIL {}:\n{e}", f.display());
+                failed += 1;
+                continue;
+            }
+        };
+        if module.fuzz_tests.is_empty() {
+            continue;
+        }
+        println!("Fuzzing {} ({runs} seeds each)", f.display());
+        let mut vm = Vm::new(module);
+        for (name, res) in vm.run_fuzz_tests(runs) {
+            match res {
+                Ok(n) => {
+                    println!("  PASS {name} ({n} seeds)");
+                    passed += 1;
+                }
+                Err((min_seed, e)) => {
+                    println!("  FAIL {name} (shrunk minimal seed={min_seed}): {e}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+    println!("\nFuzz summary: {passed} passed, {failed} failed");
+    if failed > 0 { 1 } else { 0 }
+}
+
+fn cmd_simulate(args: &[String]) -> i32 {
+    let Some(file) = args.first() else {
+        eprintln!("usage: korus simulate <file.kor> --os <linux|macos|windows> [--fn NAME]");
+        return 1;
+    };
+    let mut os = "windows".to_string();
+    let mut entry = "main".to_string();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--os" if i + 1 < args.len() => {
+                os = args[i + 1].to_ascii_lowercase();
+                i += 2;
+            }
+            "--fn" if i + 1 < args.len() => {
+                entry = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown flag `{other}`");
+                return 1;
+            }
+        }
+    }
+    let module = match compile_file(Path::new(file)) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let mut vm = Vm::new(module);
+    if let Some(frame) = vm.cap_stack.last_mut() {
+        frame.fs = korus_runtime::ProviderSpec::FsSimOs {
+            os: os.clone(),
+            files: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        };
+    }
+    println!("[Simulating OS={os}] running `{entry}` in {file}");
+    match vm.run_function(&entry, Vec::new()) {
+        Ok(val) => {
+            if val != Value::Unit {
+                println!("{val}");
+            }
+            println!(
+                "[SimOS={os}] trace chain verified: {}",
+                vm.engine.verify_trace_chain()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("SIM FAIL ({os}): {e}");
+            1
+        }
+    }
+}
+
+fn cmd_trace_view(args: &[String]) -> i32 {
+    let Some(file) = args.first() else {
+        eprintln!("usage: korus trace-view <trace.json>");
+        return 1;
+    };
+    let raw = match fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read {file}: {e}");
+            return 1;
+        }
+    };
+    println!("=== Korus Causal Trace Visualizer ===");
+    let mut expected_prev = "0".repeat(64);
+    let mut chain_ok = true;
+    let mut mermaid = String::from("```mermaid\nsequenceDiagram\n");
+    let mut count = 0usize;
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if !t.starts_with('{') {
+            continue;
+        }
+        let seq = extract_num_field(t, "seq");
+        let ts = extract_num_field(t, "timestamp_ms");
+        let kind = extract_str_field(t, "kind");
+        let actor = extract_str_field(t, "actor");
+        let detail = extract_str_field(t, "detail");
+        let prev_hash = extract_str_field(t, "prev_hash");
+        let event_hash = extract_str_field(t, "event_hash");
+
+        if !event_hash.is_empty() {
+            if count > 0 && prev_hash != expected_prev {
+                chain_ok = false;
+            }
+            let unesc_detail = detail.replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n");
+            let payload = format!("{seq}|{ts}|{kind}|{actor}|{unesc_detail}|{prev_hash}");
+            let recomputed = korus_security::crypto::sha256_hex(payload.as_bytes());
+            if recomputed != event_hash {
+                chain_ok = false;
+            }
+            expected_prev = event_hash.clone();
+        }
+        let short_hash = if event_hash.len() >= 10 {
+            &event_hash[..10]
+        } else {
+            &event_hash
+        };
+        println!("[#{seq:03}] [{short_hash}] {kind:<18} | {actor:<14} | {detail}");
+        mermaid.push_str(&format!(
+            "  VM->>+{}: {} ({})\n",
+            actor.replace(' ', "_"),
+            kind,
+            detail.chars().take(40).collect::<String>()
+        ));
+        count += 1;
+    }
+    mermaid.push_str("```\n");
+    println!(
+        "\nEvents: {count} | SHA-256 Chain Status: {}",
+        if chain_ok { "VERIFIED (TAMPER-FREE)" } else { "TAMPER DETECTED" }
+    );
+    println!("\n{mermaid}");
+    if chain_ok { 0 } else { 1 }
+}
+
+fn extract_num_field(json_line: &str, key: &str) -> String {
+    let needle = format!("\"{key}\": ");
+    json_line
+        .split(&needle)
+        .nth(1)
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or("0")
+        .to_string()
+}
+
+fn extract_str_field(json_line: &str, key: &str) -> String {
+    let needle = format!("\"{key}\": \"");
+    let Some(rest) = json_line.split(&needle).nth(1) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            out.push('\\');
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

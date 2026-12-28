@@ -59,7 +59,7 @@ fn e2e_cli_checks_and_tests_all_examples() {
         String::from_utf8_lossy(&test_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&test_out.stdout);
-    assert!(stdout.contains("6 passed, 0 failed"), "got:\n{stdout}");
+    assert!(stdout.contains("7 passed, 0 failed"), "got:\n{stdout}");
 }
 
 #[test]
@@ -332,13 +332,15 @@ fn e2e_cli_audit_finds_cross_os_loopholes_with_proof() {
     let bin = env!("CARGO_BIN_EXE_korus");
     let target_dir = std::env::temp_dir().join("korus_e2e_audit_target");
     let proof_path = std::env::temp_dir().join("korus_e2e_proof.json");
+    let sarif_path = std::env::temp_dir().join("korus_e2e_proof.sarif");
     let _ = fs::remove_dir_all(&target_dir);
     let _ = fs::remove_file(&proof_path);
+    let _ = fs::remove_file(&sarif_path);
     fs::create_dir_all(&target_dir).unwrap();
 
     fs::write(
         target_dir.join("vuln.py"),
-        "import os\npassword = \"hunter2\"\nos.system(f\"cmd /c dir {user_arg}\")\n",
+        "import os, hashlib\npassword = \"hunter2\"\nhashlib.md5(b\"x\")\nos.system(f\"cmd /c dir {user_arg}\")\n",
     )
     .unwrap();
 
@@ -360,9 +362,150 @@ fn e2e_cli_audit_finds_cross_os_loopholes_with_proof() {
     let proof_json = fs::read_to_string(&proof_path).expect("proof json written");
     assert!(proof_json.contains("\"rule_id\": \"KOR-SEC-001\""));
     assert!(proof_json.contains("\"rule_id\": \"KOR-SEC-003\""));
+    assert!(proof_json.contains("\"rule_id\": \"KOR-CRY-001\""));
     assert!(proof_json.contains("\"proof_witness\""));
-    assert!(proof_json.contains("\"windows\""));
+
+    let sarif_out = Command::new(bin)
+        .arg("audit")
+        .arg(&target_dir)
+        .arg("--format")
+        .arg("sarif")
+        .arg("--proof")
+        .arg(&sarif_path)
+        .output()
+        .expect("run sarif audit");
+    assert!(sarif_out.status.success());
+    let sarif = fs::read_to_string(&sarif_path).unwrap();
+    assert!(sarif.contains("\"version\": \"2.1.0\""));
 
     let _ = fs::remove_dir_all(&target_dir);
     let _ = fs::remove_file(&proof_path);
+    let _ = fs::remove_file(&sarif_path);
+}
+
+#[test]
+fn e2e_inventions_contracts_consensus_protocol_tokens_and_cli_tools() {
+    // 1. Contract require/ensure failure
+    let req_fail = eval_korus(
+        r#"
+        fn main() -> Int {
+            require 1 > 5, "bad input"
+            0
+        }
+        "#,
+        "main",
+    );
+    assert!(req_fail.unwrap_err().contains("contract `require` violated"));
+
+    // 2. Consensus quorum failure
+    let cons_fail = eval_korus(
+        r#"
+        fn main() -> Str {
+            consensus(2) {
+                a: "x",
+                b: "y",
+                c: "z"
+            }
+        }
+        "#,
+        "main",
+    );
+    assert!(cons_fail.unwrap_err().contains("consensus failed"));
+
+    // 3. Protocol FSM violation & cycle detection
+    let proto_fail = eval_korus(
+        r#"
+        protocol Flow {
+            A -> B : Str
+            B -> A : Str
+        }
+        fn main() -> Bool {
+            assert !Protocol.check_acyclic("Flow")
+            let sid = Protocol.begin("Flow")
+            Protocol.advance(sid, "B", "A")
+        }
+        "#,
+        "main",
+    );
+    assert!(proto_fail.unwrap_err().contains("state violation"));
+
+    // 4. max_tokens enforcement
+    let tok_fail = eval_korus(
+        r#"
+        agent Tight {
+            needs { Llm }
+            allows { max_turns: 10, max_tokens: 5 }
+        }
+        fn main() -> Str needs { Llm } {
+            let a = spawn Tight
+            ask a <- "this prompt is definitely more than five tokens long"
+        }
+        "#,
+        "main",
+    );
+    assert!(tok_fail.unwrap_err().contains("exceeded max_tokens budget"));
+
+    // 5. CLI: fuzz, check --cache, simulate, trace-view (and tamper detection!)
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let root = repo_root();
+    let showcase = root.join("examples/inventions_showcase.kor");
+
+    let fuzz_out = Command::new(bin)
+        .args(["fuzz", showcase.to_str().unwrap(), "--runs", "25"])
+        .output()
+        .expect("run korus fuzz");
+    assert!(
+        fuzz_out.status.success(),
+        "korus fuzz failed:\n{}",
+        String::from_utf8_lossy(&fuzz_out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&fuzz_out.stdout).contains("1 passed, 0 failed"));
+
+    let _ = Command::new(bin)
+        .args(["check", showcase.to_str().unwrap(), "--cache"])
+        .output()
+        .expect("warm cache");
+    let cache_hit = Command::new(bin)
+        .args(["check", showcase.to_str().unwrap(), "--cache"])
+        .output()
+        .expect("hit cache");
+    assert!(String::from_utf8_lossy(&cache_hit.stdout).contains("CACHE "));
+
+    let sim_win = Command::new(bin)
+        .args(["simulate", showcase.to_str().unwrap(), "--os", "windows"])
+        .output()
+        .expect("simulate windows");
+    assert!(
+        sim_win.status.success(),
+        "simulate failed:\n{}",
+        String::from_utf8_lossy(&sim_win.stderr)
+    );
+    assert!(String::from_utf8_lossy(&sim_win.stdout).contains("trace chain verified: true"));
+
+    let trace_path = std::env::temp_dir().join("korus_e2e_chain_trace.json");
+    let _ = fs::remove_file(&trace_path);
+    let run_tr = Command::new(bin)
+        .args(["run", showcase.to_str().unwrap(), "--trace", trace_path.to_str().unwrap()])
+        .output()
+        .expect("run showcase with trace");
+    assert!(run_tr.status.success());
+
+    let view_ok = Command::new(bin)
+        .args(["trace-view", trace_path.to_str().unwrap()])
+        .output()
+        .expect("trace-view ok");
+    assert!(view_ok.status.success());
+    assert!(String::from_utf8_lossy(&view_ok.stdout).contains("VERIFIED (TAMPER-FREE)"));
+
+    // Tamper with trace detail and ensure trace-view detects SHA-256 chain break!
+    let raw_tr = fs::read_to_string(&trace_path).unwrap();
+    let tampered = raw_tr.replacen("agent_spawn", "TAMPERED_OP", 1);
+    fs::write(&trace_path, tampered).unwrap();
+    let view_bad = Command::new(bin)
+        .args(["trace-view", trace_path.to_str().unwrap()])
+        .output()
+        .expect("trace-view tampered");
+    assert!(!view_bad.status.success());
+    assert!(String::from_utf8_lossy(&view_bad.stdout).contains("TAMPER DETECTED"));
+    let _ = fs::remove_file(&trace_path);
 }

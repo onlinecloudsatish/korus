@@ -1,3 +1,5 @@
+pub mod crypto;
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -130,6 +132,69 @@ impl AuditReport {
             ));
         }
         out.push_str("  ]\n}");
+        out
+    }
+
+    pub fn to_sarif(&self) -> String {
+        let mut results = String::new();
+        for (i, f) in self.findings.iter().enumerate() {
+            let comma = if i + 1 < self.findings.len() { "," } else { "" };
+            let level = match f.severity {
+                Severity::Critical | Severity::High => "error",
+                Severity::Medium => "warning",
+                Severity::Low => "note",
+            };
+            results.push_str(&format!(
+                "      {{\n        \"ruleId\": \"{}\",\n        \"level\": \"{level}\",\n        \"message\": {{ \"text\": \"{} | Proof: {} | Fix: {}\" }},\n        \"locations\": [{{ \"physicalLocation\": {{ \"artifactLocation\": {{ \"uri\": \"{}\" }}, \"region\": {{ \"startLine\": {} }} }} }}]\n      }}{comma}\n",
+                escape_json(&f.rule_id),
+                escape_json(&f.title),
+                escape_json(&f.proof_witness),
+                escape_json(&f.remediation),
+                escape_json(&f.file),
+                f.line.max(1)
+            ));
+        }
+        format!(
+            "{{\n  \"version\": \"2.1.0\",\n  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n  \"runs\": [{{\n    \"tool\": {{ \"driver\": {{ \"name\": \"korus-security\", \"version\": \"0.1.0\" }} }},\n    \"results\": [\n{results}    ]\n  }}]\n}}"
+        )
+    }
+
+    pub fn to_markdown(&self) -> String {
+        let os_names: Vec<&str> = self.target_os.iter().map(|o| o.as_str()).collect();
+        let mut out = format!(
+            "# Korus Cross-OS Security Proof Report\n\n\
+             - **Target:** `{}`\n\
+             - **OS Matrix:** `{}`\n\
+             - **Files Scanned:** `{}`\n\
+             - **Summary:** {} total ({} CRITICAL, {} HIGH, {} MEDIUM, {} LOW)\n\n",
+            self.root,
+            os_names.join(", "),
+            self.files_scanned,
+            self.findings.len(),
+            self.count_severity(Severity::Critical),
+            self.count_severity(Severity::High),
+            self.count_severity(Severity::Medium),
+            self.count_severity(Severity::Low),
+        );
+        if self.findings.is_empty() {
+            out.push_str("> **PASS:** Zero loopholes detected across selected OS targets.\n");
+            return out;
+        }
+        out.push_str("| Severity | Rule | CWE | OS | Location | Proof Witness | Remediation |\n|---|---|---|---|---|---|---|\n");
+        for f in &self.findings {
+            let aos: Vec<&str> = f.affected_os.iter().map(|o| o.as_str()).collect();
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | `{}:{}` | {} | {} |\n",
+                f.severity.as_str(),
+                f.rule_id,
+                f.cwe,
+                aos.join(", "),
+                f.file,
+                f.line,
+                f.proof_witness.replace('|', "\\|"),
+                f.remediation.replace('|', "\\|"),
+            ));
+        }
         out
     }
 
@@ -644,7 +709,137 @@ fn analyze_file(
                 });
             }
         }
+
+        // 14. High-entropy unknown secret detection (Shannon entropy > 4.2 on >= 24-char quoted string)
+        if !file_str.contains("crypto.rs") {
+            if let Some(high_tok) = find_high_entropy_literal(trimmed) {
+                let aos = os_match(
+                    target_os,
+                    &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows],
+                );
+                if !aos.is_empty() {
+                    out.push(SecurityProof {
+                        rule_id: "KOR-ENT-001".into(),
+                        title: "High-entropy token/secret literal detected via Shannon entropy".into(),
+                        cwe: "CWE-798".into(),
+                        severity: Severity::High,
+                        affected_os: aos,
+                        file: file_str.clone(),
+                        line: line_no,
+                        snippet: redact_snippet(trimmed),
+                        proof_witness: format!(
+                            "Quoted literal (len={}, H={:.2} bits/char) exceeds randomness threshold for normal code",
+                            high_tok.len(),
+                            crypto::shannon_entropy(high_tok)
+                        ),
+                        remediation: "Move secret material out of source code and wrap at runtime via `Secret.wrap(...)`.".into(),
+                    });
+                }
+            }
+        }
+
+        // 15. Supply-chain & container pinning loopholes
+        if (lower.contains("pip install ") && !lower.contains("==") && !lower.contains("-r "))
+            || (lower.starts_with("from ") && lower.contains(":latest"))
+            || (lower.contains("http://registry.") || lower.contains("http://pypi."))
+        {
+            let aos = os_match(
+                target_os,
+                &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows],
+            );
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-SUP-001".into(),
+                    title: "Unpinned dependency or insecure package registry (supply-chain risk)".into(),
+                    cwe: "CWE-829".into(),
+                    severity: Severity::Medium,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "Floating `:latest` tag / unpinned install or plaintext registry allows silent dependency substitution".into(),
+                    remediation: "Pin exact versions / SHA-256 digests and use HTTPS registries.".into(),
+                });
+            }
+        }
+
+        // 16. Weak cryptography & TLS verification bypass
+        if lower.contains("verify=false")
+            || lower.contains("insecureskipverify: true")
+            || lower.contains("curl -k ")
+            || lower.contains("--insecure")
+            || lower.contains("hashlib.md5(")
+            || lower.contains("aes/ecb")
+        {
+            let aos = os_match(
+                target_os,
+                &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows],
+            );
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-CRY-001".into(),
+                    title: "Disabled TLS certificate verification or weak cryptographic primitive".into(),
+                    cwe: "CWE-295".into(),
+                    severity: Severity::High,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "Disabling TLS verification permits active MITM interception; MD5/AES-ECB leaks plaintext structure".into(),
+                    remediation: "Enforce strict TLS certificate validation and use SHA-256 / AEAD (AES-GCM / ChaCha20-Poly1305).".into(),
+                });
+            }
+        }
+
+        // 17. TOCTOU race condition pattern (check-then-use on file path)
+        if lower.contains("os.path.exists(") && content.contains("open(")
+            || (lower.contains("if fs.exists(") && content.contains("Fs.write("))
+        {
+            let aos = os_match(
+                target_os,
+                &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows],
+            );
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-RACE-001".into(),
+                    title: "Time-of-check to time-of-use (TOCTOU) file race window".into(),
+                    cwe: "CWE-367".into(),
+                    severity: Severity::Low,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "Path state can change (symlink swap / deletion) between `exists` check and subsequent file open/write".into(),
+                    remediation: "Use atomic open/create (`O_CREAT|O_EXCL`) or Korus `Fs.Memory` / transactional writes.".into(),
+                });
+            }
+        }
     }
+}
+
+fn find_high_entropy_literal(line: &str) -> Option<&str> {
+    let mut rest = line;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let cand = &after[..end];
+        if cand.len() >= 24
+            && !cand.contains(' ')
+            && !cand.contains('/')
+            && !cand.contains("://")
+            && !cand.contains("${")
+            && !cand.starts_with("abcdef")
+            && !cand.starts_with("e3b0c4")
+            && !cand.starts_with("ba7816")
+            && crypto::shannon_entropy(cand) >= 4.25
+        {
+            return Some(cand);
+        }
+        rest = &after[end + 1..];
+    }
+    None
 }
 
 fn detect_hardcoded_secret(raw: &str, lower: &str) -> Option<&'static str> {
@@ -658,8 +853,17 @@ fn detect_hardcoded_secret(raw: &str, lower: &str) -> Option<&'static str> {
             }
         }
     }
-    if raw.contains("ghp_") || raw.contains("xoxb-") || raw.contains("sk-proj-") || raw.contains("sk-live-") {
-        return Some("API token");
+    for prefix in ["ghp_", "xoxb-", "sk-proj-", "sk-live-"] {
+        if let Some(pos) = raw.find(prefix) {
+            let after = &raw[pos + prefix.len()..];
+            let token_chars = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .count();
+            if token_chars >= 6 {
+                return Some("API token");
+            }
+        }
     }
     let has_secret_var = lower.contains("api_key = \"")
         || lower.contains("secret_key = \"")

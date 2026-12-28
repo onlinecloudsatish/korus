@@ -32,8 +32,8 @@
 - [x] End-to-end orchestration examples & automated test suite
 - [ ] Scale path toward 100k -> 1M+ LOC (stdlib, package registry, native LLVM/C backend, LSP, property fuzzer)
 
-## Milestone 6: Polyglot Security & 500-Feature Matrix (227 / 500 Covered)
-- [x] 36-language polyglot detector & 88 CWE-tagged cross-OS loophole rules (`korus languages`)
+## Milestone 6: Polyglot Security & 500-Feature Matrix (298 / 500 Covered)
+- [x] 58-language polyglot detector & 127 CWE-tagged cross-OS loophole rules covering all backend, mainframe, mobile, Web3, API, and IaC ecosystems (`korus languages`)
 - [x] Bounded 500-iteration feature verification loop (`korus features --target 500`)
-- [x] RFC 2104/4231 `Crypto.hmac_sha256`, `Crypto.constant_time_eq`, `RateLimit`, `Lock`, `Budget`, `Diff`, `Json`, `Polyglot`, `Matrix`
-- [ ] Expand from 227 implemented features to 500 across native LLVM/C codegen, LSP, package manager, and deep AST-level polyglot dataflow rules (273 slots open)
+- [x] Pure-Rust `Crypto` (SHA-256, HMAC, constant-time, Merkle, UUID), `Guard`, `Canary`, `Quorum`, `Sanitize`, `Entropy`, `Lease`, `Quarantine`, `RedTeam`, `RateLimit`, `Lock`, `Budget`, `Diff`, `Json`, `Polyglot`, `Matrix`
+- [ ] Expand from 298 implemented features to 500 across native LLVM/C codegen, LSP, package manager, and deep AST-level polyglot dataflow rules (202 slots open)

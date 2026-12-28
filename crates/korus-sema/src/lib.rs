@@ -750,6 +750,14 @@ impl Checker {
                         | "Json"
                         | "Polyglot"
                         | "Matrix"
+                        | "Guard"
+                        | "Canary"
+                        | "Quorum"
+                        | "Sanitize"
+                        | "Entropy"
+                        | "Lease"
+                        | "Quarantine"
+                        | "RedTeam"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1176,7 +1184,10 @@ impl Checker {
             ("Tape", "int") => Type::Int,
             ("Tape", "str") => Type::Str,
             ("Tape", "choice") => Type::Any,
-            ("Crypto", "sha256") | ("Crypto", "hmac_sha256") => Type::Str,
+            ("Crypto", "sha256")
+            | ("Crypto", "hmac_sha256")
+            | ("Crypto", "merkle_root")
+            | ("Crypto", "uuid_v4_from_seed") => Type::Str,
             ("Crypto", "constant_time_eq") => Type::Bool,
             ("RateLimit", "allow") => Type::Bool,
             ("RateLimit", "reset") => Type::Unit,
@@ -1189,6 +1200,26 @@ impl Checker {
             ("Polyglot", "detect") => Type::Str,
             ("Polyglot", "languages") => Type::List(Box::new(Type::Str)),
             ("Matrix", "run_loop_check") => Type::Str,
+            ("Guard", "is_email")
+            | ("Guard", "is_uuid")
+            | ("Guard", "no_sqli")
+            | ("Guard", "no_cmdi") => Type::Bool,
+            ("Canary", "plant") => Type::Str,
+            ("Canary", "check_leak") => Type::Bool,
+            ("Quorum", "majority") => Type::Str,
+            ("Quorum", "agree_ratio") => Type::Int,
+            ("Sanitize", "html") | ("Sanitize", "sql_ident") | ("Sanitize", "filename") => {
+                Type::Str
+            }
+            ("Entropy", "bits") => Type::Float,
+            ("Entropy", "is_strong_secret") => Type::Bool,
+            ("Lease", "issue") => Type::Int,
+            ("Lease", "is_valid") | ("Lease", "revoke") => Type::Bool,
+            ("Quarantine", "isolate")
+            | ("Quarantine", "is_isolated")
+            | ("Quarantine", "release") => Type::Bool,
+            ("RedTeam", "prompt_probes") => Type::List(Box::new(Type::Str)),
+            ("RedTeam", "scan_snippet") => Type::Str,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

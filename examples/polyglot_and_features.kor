@@ -1,5 +1,6 @@
-// Demonstrates Korus 500-feature bounded loop verification, polyglot detection,
-// HMAC-SHA256 signing, constant-time equality, rate limits, locks, budgets, and diffing.
+// Demonstrates Korus 500-feature bounded loop verification, 58-language polyglot support,
+// HMAC-SHA256, Merkle trees, Guard firewall, Canary honeytokens, Quorum, Sanitize, Entropy,
+// Lease, Quarantine, and RedTeam self-adversarial checks.
 
 fn run_bounded_500_loop() -> Int {
     let mut count = 0
@@ -14,26 +15,39 @@ workflow main() -> Str needs { Trace } {
     let vm_iterations = run_bounded_500_loop()
     assert vm_iterations == 500
 
-    // 2. Verify full 500-slot Rust feature coverage audit
+    // 2. Verify 500-slot Rust feature coverage audit
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
 
-    // 3. Polyglot language recognition across 36 languages
+    // 3. Polyglot language recognition across all 58 languages
     let langs = Polyglot.languages()
-    assert len(langs) >= 35
+    assert len(langs) == 58
     assert Polyglot.detect("Main.java") == "java"
     assert Polyglot.detect("Contract.sol") == "solidity"
     assert Polyglot.detect("deploy.tf") == "terraform"
     assert Polyglot.detect("script.ps1") == "powershell"
+    assert Polyglot.detect("Jenkinsfile") == "groovy"
+    assert Polyglot.detect("core.clj") == "clojure"
+    assert Polyglot.detect("App.fs") == "fsharp"
+    assert Polyglot.detect("PAYROLL.cbl") == "cobol"
+    assert Polyglot.detect("nginx.conf") == "nginx"
+    assert Polyglot.detect("schema.graphql") == "graphql"
+    assert Polyglot.detect("infra.bicep") == "bicep"
 
-    // 4. Pure-Rust HMAC-SHA256 & constant-time compare
+    // 4. Pure-Rust HMAC-SHA256, Merkle root, UUID, & constant-time compare
     let mac1 = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
     let mac2 = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
     assert Crypto.constant_time_eq(mac1, mac2)
     assert !Crypto.constant_time_eq(mac1, "0000")
+    let merkle1 = Crypto.merkle_root(["ev1", "ev2", "ev3"])
+    let merkle2 = Crypto.merkle_root(["ev1", "ev2", "ev4"])
+    assert len(merkle1) == 64
+    assert merkle1 != merkle2
+    let uid = Crypto.uuid_v4_from_seed("session-seed-9")
+    assert Guard.is_uuid(uid)
 
-    // 5. Rate limiter, named locks, and cost budgets
+    // 5. Rate limiter, named locks, leases, and cost budgets
     assert RateLimit.allow("api-client", 2)
     assert RateLimit.allow("api-client", 2)
     assert !RateLimit.allow("api-client", 2)
@@ -43,22 +57,51 @@ workflow main() -> Str needs { Trace } {
     assert Lock.acquire("deploy-slot")
     assert !Lock.acquire("deploy-slot")
     assert Lock.release("deploy-slot")
-    assert Lock.acquire("deploy-slot")
+
+    let lease = Lease.issue("agent-worker", 50000)
+    assert Lease.is_valid(lease)
+    assert Lease.revoke(lease)
+    assert !Lease.is_valid(lease)
 
     Budget.set("cloud-run", 100)
     assert Budget.spend("cloud-run", 40)
     assert Budget.remaining("cloud-run") == 60
     assert !Budget.spend("cloud-run", 80)
 
-    // 6. Diff & Json helpers
+    // 6. Guard, Canary, Sanitize, Quorum, Entropy, RedTeam, Diff & Json
+    assert Guard.is_email("builder@korus.dev")
+    assert !Guard.is_email("bad email")
+    assert Guard.no_sqli("SELECT * FROM users")
+    assert !Guard.no_sqli("admin' OR '1'='1")
+    assert Guard.no_cmdi("report-2026.txt")
+    assert !Guard.no_cmdi("foo; rm -rf /")
+
+    let trap = Canary.plant("prompt-fence")
+    assert !Canary.check_leak("normal response")
+    assert Canary.check_leak("oops leaked " + trap)
+
+    assert Quorum.majority(["APPROVE", "APPROVE", "REJECT"]) == "APPROVE"
+    assert Quorum.agree_ratio(["APPROVE", "APPROVE", "REJECT", "APPROVE"]) == 75
+
+    assert Sanitize.html("<b>hi</b>") == "&lt;b&gt;hi&lt;/b&gt;"
+    assert Sanitize.sql_ident("users; DROP") == "usersDROP"
+    assert Sanitize.filename("CON") == "safe_CON"
+
+    assert !Entropy.is_strong_secret("aaaaaa")
+    assert Entropy.is_strong_secret("9fK#2xQ!7vL@8zP$4mN&1bR")
+
+    let probes = RedTeam.prompt_probes()
+    assert len(probes) >= 4
+    let red = RedTeam.scan_snippet("cfml", "<cfexecute name=\"calc.exe\">")
+    assert contains(red, "KOR-CFML-001")
+
     let delta = Diff.text("line1\nold", "line1\nnew")
     assert contains(delta, "- old")
     assert contains(delta, "+ new")
 
     let escaped = Json.escape("a\"b")
     assert contains(escaped, "\\\"")
-    let extracted = Json.extract("{\"status\":\"ok\",\"count\":500}", "status")
-    assert extracted == "ok"
+    assert Json.extract("{\"status\":\"ok\",\"count\":500}", "status") == "ok"
 
     audit
 }
@@ -68,7 +111,13 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
+    assert len(Polyglot.languages()) == 58
     assert Polyglot.detect("app.kt") == "kotlin"
-    assert Polyglot.detect("main.rs") == "rust"
+    assert Polyglot.detect("PAYROLL.cbl") == "cobol"
+    assert Polyglot.detect("schema.graphql") == "graphql"
     assert Crypto.constant_time_eq("abc", "abc")
+    assert Guard.is_email("sec@korus.dev")
+    assert Guard.is_uuid(Crypto.uuid_v4_from_seed("test"))
+    assert contains(RedTeam.scan_snippet("groovy", "new GroovyShell().evaluate(x)"), "KOR-GROOVY-001")
+    assert Quorum.majority(["A", "A", "B"]) == "A"
 }

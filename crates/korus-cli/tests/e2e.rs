@@ -640,3 +640,159 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     let _ = fs::remove_dir_all(&scan_dir);
     let _ = fs::remove_file(&proof_path);
 }
+
+#[test]
+fn e2e_all_58_backend_languages_and_quarantine_inventions() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+
+    // 1. Verify Quarantine.isolate blocks ask_agent and Quarantine.release unblocks it
+    let q_err = eval_korus(
+        r#"
+        agent Worker {
+            model: "deterministic"
+            needs { Llm }
+            allows { max_turns: 4, max_tokens: 512 }
+        }
+        fn main() -> Str needs { Llm } {
+            let w = spawn Worker
+            assert Quarantine.isolate(w, "prompt hijack detected")
+            assert Quarantine.is_isolated(w)
+            ask w <- "hello"
+        }
+        "#,
+        "main",
+    );
+    assert!(q_err.unwrap_err().contains("QUARANTINED"));
+
+    let q_ok = eval_korus(
+        r#"
+        agent Worker {
+            model: "deterministic"
+            needs { Llm }
+            allows { max_turns: 4, max_tokens: 512 }
+            on ask(x: Str) -> Str { "OK" }
+        }
+        fn main() -> Str needs { Llm } {
+            let w = spawn Worker
+            assert Quarantine.isolate(w, "pause")
+            assert Quarantine.release(w)
+            assert !Quarantine.is_isolated(w)
+            ask w <- "resume"
+        }
+        "#,
+        "main",
+    );
+    assert_eq!(q_ok.unwrap().0, Value::Str("OK".into()));
+
+    // 2. Verify all 58 languages appear in `korus languages`
+    let lang_out = Command::new(bin)
+        .args(["languages"])
+        .output()
+        .expect("run korus languages");
+    assert!(lang_out.status.success());
+    let lang_stdout = String::from_utf8_lossy(&lang_out.stdout);
+    assert!(lang_stdout.contains("(58)"), "expected 58 languages:\n{lang_stdout}");
+    for backend in [
+        "Groovy / Jenkinsfile",
+        "Clojure",
+        "F#",
+        "Visual Basic .NET",
+        "Crystal",
+        "Gleam",
+        "V (Vlang)",
+        "D (Dlang)",
+        "Hack (HHVM)",
+        "Mojo",
+        "ColdFusion / CFML",
+        "COBOL",
+        "Ada",
+        "Fortran",
+        "Pascal / Delphi",
+        "Salesforce Apex",
+        "SAP ABAP",
+        "GraphQL",
+        "Protocol Buffers / gRPC",
+        "Prisma Schema",
+        "Azure Bicep",
+        "Nginx / HAProxy / Edge",
+    ] {
+        assert!(lang_stdout.contains(backend), "missing backend language {backend}");
+    }
+
+    // 3. Scan vulnerable samples in all 22 new backend/API languages
+    let back_dir = std::env::temp_dir().join("korus_e2e_backend_universe");
+    let proof_path = std::env::temp_dir().join("korus_e2e_backend_proof.json");
+    let _ = fs::remove_dir_all(&back_dir);
+    let _ = fs::remove_file(&proof_path);
+    fs::create_dir_all(&back_dir).unwrap();
+
+    fs::write(back_dir.join("Jenkinsfile"), "new GroovyShell().evaluate(params.CMD)\nsh \"echo $USER_ARG\"\n").unwrap();
+    fs::write(back_dir.join("core.clj"), "(clojure.core/read-string payload)\n(clojure.java.shell/sh \"id\")\n").unwrap();
+    fs::write(back_dir.join("App.fs"), "let bf = new BinaryFormatter()\nlet q = \"SELECT \" + input in new SqlCommand(q)\n").unwrap();
+    fs::write(back_dir.join("WinSvc.vb"), "Microsoft.VisualBasic.Interaction.Shell(\"cmd /c dir\")\n").unwrap();
+    fs::write(back_dir.join("server.cr"), "Process.run(\"ls\", shell: true)\ndb.query(\"SELECT * FROM u WHERE n=#{name}\")\n").unwrap();
+    fs::write(back_dir.join("ffi.gleam"), "@external(erlang, \"os\", \"cmd\")\n").unwrap();
+    fs::write(back_dir.join("cmd.v"), "os.execute(user_cmd)\n").unwrap();
+    fs::write(back_dir.join("runner.d"), "executeShell(cmd);\n").unwrap();
+    fs::write(back_dir.join("page.hack"), "$obj = unserialize($_POST['p']);\n").unwrap();
+    fs::write(back_dir.join("ai.mojo"), "Python.evaluate(user_code)\n").unwrap();
+    fs::write(back_dir.join("admin.cfm"), "<cfexecute name=\"cmd.exe\">\n<cfquery>SELECT * FROM u WHERE id=#url.id#</cfquery>\n").unwrap();
+    fs::write(back_dir.join("MAINFRAME.cbl"), "EXEC SQL PREPARE S1 FROM :WS-SQL END-EXEC\nCALL 'SYSTEM' USING CMD\n").unwrap();
+    fs::write(back_dir.join("ctrl.adb"), "pragma Unchecked; use Ada.Unchecked_Conversion;\n").unwrap();
+    fs::write(back_dir.join("hpc.f90"), "CALL EXECUTE_COMMAND_LINE(cmd)\n").unwrap();
+    fs::write(back_dir.join("Legacy.pas"), "ShellExecute(0, 'open', PChar(UserPath), nil, nil, 1);\n").unwrap();
+    fs::write(back_dir.join("LeadCtrl.cls"), "public without sharing class LeadCtrl { void f(String n){ Database.query('SELECT Id FROM Lead WHERE Name=' + n); } }\n").unwrap();
+    fs::write(back_dir.join("Z_EXEC.abap"), "CALL 'SYSTEM' ID 'COMMAND' FIELD lv_cmd.\n").unwrap();
+    fs::write(back_dir.join("api.graphql"), "type Mutation { deleteAll: Boolean }\n").unwrap();
+    fs::write(back_dir.join("auth.proto"), "message LoginReq { string password = 1; }\n").unwrap();
+    fs::write(back_dir.join("schema.prisma"), "datasource db { url = \"postgres://admin:secret@db.prod:5432/app\" }\n").unwrap();
+    fs::write(back_dir.join("main.bicep"), "properties: { allowBlobPublicAccess: true\nsupportsHttpsTrafficOnly: false }\n").unwrap();
+    fs::write(back_dir.join("nginx.conf"), "server { autoindex on; add_header Access-Control-Allow-Origin \"*\"; }\n").unwrap();
+
+    let audit_out = Command::new(bin)
+        .args([
+            "audit",
+            back_dir.to_str().unwrap(),
+            "--os",
+            "all",
+            "--proof",
+            proof_path.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .expect("run backend universe audit");
+    assert!(!audit_out.status.success());
+    let proof = fs::read_to_string(&proof_path).expect("backend proof json");
+    for rule_id in [
+        "KOR-GROOVY-001",
+        "KOR-CLJ-001",
+        "KOR-FS-001",
+        "KOR-VB-001",
+        "KOR-CR-001",
+        "KOR-GLEAM-001",
+        "KOR-V-001",
+        "KOR-D-001",
+        "KOR-HACK-001",
+        "KOR-MOJO-001",
+        "KOR-CFML-001",
+        "KOR-CFML-002",
+        "KOR-COBOL-001",
+        "KOR-ADA-001",
+        "KOR-FORT-001",
+        "KOR-PAS-001",
+        "KOR-APEX-001",
+        "KOR-APEX-002",
+        "KOR-ABAP-001",
+        "KOR-GQL-001",
+        "KOR-PROTO-001",
+        "KOR-PRISMA-001",
+        "KOR-BICEP-001",
+        "KOR-BICEP-002",
+        "KOR-NGINX-001",
+    ] {
+        assert!(proof.contains(rule_id), "missing backend rule {rule_id} in proof");
+    }
+
+    let _ = fs::remove_dir_all(&back_dir);
+    let _ = fs::remove_file(&proof_path);
+}

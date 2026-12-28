@@ -75,6 +75,16 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F053", "Tooling", "Text Patch Diff Engine (`Diff.text`) & Safe JSON Utilities (`Json.*`)"),
     ("KOR-F054", "Tooling", "Runtime Polyglot Detection (`Polyglot.detect` / `Polyglot.languages`)"),
     ("KOR-F055", "Tooling", "500-Slot Feature Coverage & Loop-Termination Self-Verifier (`korus features`)"),
+    ("KOR-F056", "Security", "Pure-Rust Binary SHA-256 Merkle Root Tree (`Crypto.merkle_root`)"),
+    ("KOR-F057", "Security", "Deterministic Cryptographic UUID v4 Generator (`Crypto.uuid_v4_from_seed`)"),
+    ("KOR-F058", "Security", "Zero-Trust Input Firewall (`Guard.is_email`/`is_uuid`/`no_sqli`/`no_cmdi`)"),
+    ("KOR-F059", "Security", "Honeytoken Canary Exfiltration Trap (`Canary.plant` / `Canary.check_leak`)"),
+    ("KOR-F060", "Orchestration", "Byzantine Quorum Majority & Agreement Ratio (`Quorum.majority`/`agree_ratio`)"),
+    ("KOR-F061", "Security", "Context-Aware Polyglot Output Encoders (`Sanitize.html`/`sql_ident`/`filename`)"),
+    ("KOR-F062", "Security", "Shannon Entropy & Secret Strength Evaluator (`Entropy.bits`/`is_strong_secret`)"),
+    ("KOR-F063", "Orchestration", "Logical-Step Capability Lease & Revocation (`Lease.issue`/`is_valid`/`revoke`)"),
+    ("KOR-F064", "Orchestration", "Autonomous Agent Compromise Quarantine (`Quarantine.isolate` dispatch lock)"),
+    ("KOR-F065", "Tooling", "In-Language Self-Adversarial RedTeam Suite (`RedTeam.prompt_probes`/`scan_snippet`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -173,8 +183,8 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert!(report.implemented_count >= 190);
+        assert!(report.implemented_count >= 285);
         assert_eq!(report.implemented_count + report.uncovered_slots, 500);
-        assert!(SUPPORTED_LANGUAGES.len() >= 35);
+        assert_eq!(SUPPORTED_LANGUAGES.len(), 58);
     }
 }

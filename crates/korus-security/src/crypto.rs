@@ -159,6 +159,40 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Computes a binary SHA-256 Merkle root over a list of leaf payloads.
+pub fn merkle_root_hex(leaves: &[String]) -> String {
+    if leaves.is_empty() {
+        return sha256_hex(b"");
+    }
+    let mut layer: Vec<String> = leaves
+        .iter()
+        .map(|s| sha256_hex(format!("leaf:{s}").as_bytes()))
+        .collect();
+    while layer.len() > 1 {
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+        for pair in layer.chunks(2) {
+            let right = if pair.len() == 2 { &pair[1] } else { &pair[0] };
+            next.push(sha256_hex(format!("node:{}:{}", pair[0], right).as_bytes()));
+        }
+        layer = next;
+    }
+    layer.into_iter().next().unwrap_or_else(|| sha256_hex(b""))
+}
+
+/// Deterministically derives an RFC 4122 version-4-formatted UUID from SHA-256(seed).
+pub fn uuid_v4_from_seed(seed: &str) -> String {
+    let mut bytes = sha256_bytes(seed.as_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant RFC 4122
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +230,21 @@ mod tests {
         assert!(constant_time_eq(b"korus-token-123", b"korus-token-123"));
         assert!(!constant_time_eq(b"korus-token-123", b"korus-token-124"));
         assert!(!constant_time_eq(b"short", b"much-longer"));
+    }
+
+    #[test]
+    fn merkle_root_and_uuid_are_deterministic_and_tamper_sensitive() {
+        let r1 = merkle_root_hex(&["a".into(), "b".into(), "c".into()]);
+        let r2 = merkle_root_hex(&["a".into(), "b".into(), "c".into()]);
+        let r3 = merkle_root_hex(&["a".into(), "b".into(), "tampered".into()]);
+        assert_eq!(r1, r2);
+        assert_ne!(r1, r3);
+        assert_eq!(r1.len(), 64);
+
+        let u1 = uuid_v4_from_seed("agent-session-42");
+        let u2 = uuid_v4_from_seed("agent-session-42");
+        assert_eq!(u1, u2);
+        assert_eq!(u1.len(), 36);
+        assert_eq!(&u1[14..15], "4");
     }
 }

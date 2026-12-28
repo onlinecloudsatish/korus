@@ -6,6 +6,7 @@ members = [
     "crates/korus-parser",
     "crates/korus-sema",
     "crates/korus-bytecode",
+    "crates/korus-security",
     "crates/korus-runtime",
     "crates/korus-cli",
 ]
@@ -14,4 +15,3 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["Korus Language Authors"]

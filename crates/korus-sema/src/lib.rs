@@ -11,6 +11,8 @@ pub enum Type {
     Str,
     Unit,
     Any,
+    Secret(Box<Type>),
+    Tainted(Box<Type>),
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Struct(String),
@@ -32,6 +34,28 @@ impl Type {
         }
     }
 
+    pub fn contains_secret(&self) -> bool {
+        match self {
+            Type::Secret(_) => true,
+            Type::Tainted(inner) | Type::List(inner) | Type::Refinement { base: inner, .. } => {
+                inner.contains_secret()
+            }
+            Type::Map(k, v) => k.contains_secret() || v.contains_secret(),
+            _ => false,
+        }
+    }
+
+    pub fn contains_taint(&self) -> bool {
+        match self {
+            Type::Tainted(_) => true,
+            Type::Secret(inner) | Type::List(inner) | Type::Refinement { base: inner, .. } => {
+                inner.contains_taint()
+            }
+            Type::Map(k, v) => k.contains_taint() || v.contains_taint(),
+            _ => false,
+        }
+    }
+
     pub fn is_compatible(&self, expected: &Type) -> bool {
         if *self == Type::Any || *expected == Type::Any {
             return true;
@@ -42,6 +66,8 @@ impl Type {
             return true;
         }
         match (a, b) {
+            (Type::Secret(x), Type::Secret(y)) => x.is_compatible(y),
+            (Type::Tainted(x), Type::Tainted(y)) => x.is_compatible(y),
             (Type::List(x), Type::List(y)) => x.is_compatible(y),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => k1.is_compatible(k2) && v1.is_compatible(v2),
             (Type::Float, Type::Int) => false,
@@ -184,6 +210,22 @@ impl Checker {
                     .map(|t| self.resolve_type(t))
                     .unwrap_or(Type::Any);
                 Type::List(Box::new(inner))
+            }
+            "Secret" => {
+                let inner = te
+                    .args
+                    .first()
+                    .map(|t| self.resolve_type(t))
+                    .unwrap_or(Type::Str);
+                Type::Secret(Box::new(inner))
+            }
+            "Tainted" => {
+                let inner = te
+                    .args
+                    .first()
+                    .map(|t| self.resolve_type(t))
+                    .unwrap_or(Type::Str);
+                Type::Tainted(Box::new(inner))
             }
             "Map" => {
                 let k = te
@@ -660,14 +702,23 @@ impl Checker {
             ExprKind::InterpStr(parts) => {
                 for p in parts {
                     if let StrPart::Expr(e) = p {
-                        self.check_expr(e);
+                        let ty = self.check_expr(e);
+                        if ty.contains_secret() {
+                            self.err(
+                                e.span,
+                                "information-flow leak: Secret value cannot be interpolated into string without `Secret.redact(...)`",
+                            );
+                        }
                     }
                 }
                 Type::Str
             }
             ExprKind::SelfRef => Type::Int,
             ExprKind::Ident(name) => {
-                if matches!(name.as_str(), "Llm" | "Fs" | "Clock" | "Trace" | "Net") {
+                if matches!(
+                    name.as_str(),
+                    "Llm" | "Fs" | "Clock" | "Trace" | "Net" | "Secret" | "Security"
+                ) {
                     return Type::Module(name.clone());
                 }
                 if let Some(b) = self.lookup(name) {
@@ -876,6 +927,12 @@ impl Checker {
             ExprKind::Ask { target, payload } => {
                 let tty = self.check_expr(target);
                 let pty = self.check_expr(payload);
+                if pty.contains_secret() {
+                    self.err(
+                        payload.span,
+                        "information-flow leak: Secret value cannot be sent via `ask` without `Secret.redact(...)`",
+                    );
+                }
                 match tty.unwrap_refinement() {
                     Type::AgentHandle(agent_name) => {
                         if let Some(ainfo) = self.info.agents.get(agent_name).cloned() {
@@ -910,7 +967,13 @@ impl Checker {
             }
             ExprKind::Tell { target, payload } => {
                 let tty = self.check_expr(target);
-                self.check_expr(payload);
+                let pty = self.check_expr(payload);
+                if pty.contains_secret() {
+                    self.err(
+                        payload.span,
+                        "information-flow leak: Secret value cannot be sent via `tell` without `Secret.redact(...)`",
+                    );
+                }
                 if let Type::AgentHandle(agent_name) = tty.unwrap_refinement() {
                     if let Some(ainfo) = self.info.agents.get(agent_name).cloned() {
                         for cap in &ainfo.needs {
@@ -980,6 +1043,16 @@ impl Checker {
     }
 
     fn check_call_by_name(&mut self, name: &str, arg_tys: Vec<Type>, span: Span) -> Type {
+        if matches!(name, "print" | "println" | "str")
+            && arg_tys.iter().any(|t| t.contains_secret())
+        {
+            self.err(
+                span,
+                format!(
+                    "information-flow leak: Secret value cannot flow into `{name}` without `Secret.redact(...)`"
+                ),
+            );
+        }
         let Some(sig) = self.info.functions.get(name).cloned() else {
             self.err(span, format!("undefined function `{name}`"));
             return Type::Any;
@@ -1018,21 +1091,81 @@ impl Checker {
         &mut self,
         module: &str,
         method: &str,
-        _args: &[Type],
+        args: &[Type],
         span: Span,
     ) -> Type {
         match (module, method) {
+            ("Secret", "wrap") => {
+                let inner = args.first().cloned().unwrap_or(Type::Str);
+                Type::Secret(Box::new(inner))
+            }
+            ("Secret", "redact") => Type::Str,
+            ("Security", "taint") => {
+                let inner = args.first().cloned().unwrap_or(Type::Str);
+                Type::Tainted(Box::new(inner))
+            }
+            ("Security", "is_tainted") => Type::Bool,
+            ("Security", "sanitize_path") | ("Security", "sanitize_url") => Type::Str,
+            ("Security", "audit") => {
+                self.require_capability("Fs", span);
+                Type::Str
+            }
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        format!(
+                            "information-flow leak: Secret value cannot flow into `{module}.{method}`"
+                        ),
+                    );
+                }
                 Type::Str
             }
-            ("Llm", "Scripted") | ("Llm", "RuleBased") | ("Llm", "Echo") | ("Llm", "Http") => Type::Any,
+            ("Llm", "Http") => {
+                if args.first().is_some_and(|t| t.contains_taint()) {
+                    self.err(
+                        span,
+                        "taint violation: Tainted URL cannot flow into `Llm.Http` without `Security.sanitize_url(...)`",
+                    );
+                }
+                Type::Any
+            }
+            ("Llm", "Scripted") | ("Llm", "RuleBased") | ("Llm", "Echo") => Type::Any,
             ("Fs", "read") => {
                 self.require_capability("Fs", span);
+                if args.first().is_some_and(|t| t.contains_taint()) {
+                    self.err(
+                        span,
+                        "taint violation: Tainted path cannot flow into `Fs.read` without `Security.sanitize_path(...)`",
+                    );
+                }
                 Type::Str
             }
-            ("Fs", "write") | ("Fs", "exists") => {
+            ("Fs", "write") => {
                 self.require_capability("Fs", span);
+                if args.first().is_some_and(|t| t.contains_taint()) {
+                    self.err(
+                        span,
+                        "taint violation: Tainted path cannot flow into `Fs.write` without `Security.sanitize_path(...)`",
+                    );
+                }
+                if args.get(1).is_some_and(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Fs.write`",
+                    );
+                }
+                Type::Bool
+            }
+            ("Fs", "exists") => {
+                self.require_capability("Fs", span);
+                if args.first().is_some_and(|t| t.contains_taint()) {
+                    self.err(
+                        span,
+                        "taint violation: Tainted path cannot flow into `Fs.exists` without `Security.sanitize_path(...)`",
+                    );
+                }
                 Type::Bool
             }
             ("Fs", "Memory") | ("Fs", "Disk") => Type::Any,
@@ -1043,6 +1176,12 @@ impl Checker {
             ("Clock", "Fixed") | ("Clock", "System") => Type::Any,
             ("Trace", "emit") => {
                 self.require_capability("Trace", span);
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Trace.emit`",
+                    );
+                }
                 Type::Unit
             }
             ("Trace", "count") => {

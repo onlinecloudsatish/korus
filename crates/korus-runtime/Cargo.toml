@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 korus-bytecode = { path = "../korus-bytecode" }
+korus-security = { path = "../korus-security" }

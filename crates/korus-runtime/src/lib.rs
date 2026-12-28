@@ -2,8 +2,9 @@ use korus_bytecode::{CompiledModule, ConstVal, Op};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
+use std::io::Write as IoWrite;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +15,8 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     Str(String),
+    Secret(String),
+    Tainted(Box<Value>),
     Unit,
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
@@ -30,6 +33,29 @@ pub enum Value {
     Provider(ProviderSpec),
 }
 
+impl Value {
+    pub fn is_secret(&self) -> bool {
+        match self {
+            Value::Secret(_) => true,
+            Value::Tainted(inner) => inner.is_secret(),
+            Value::List(items) => items.iter().any(|v| v.is_secret()),
+            Value::Map(map) => map.values().any(|v| v.is_secret()),
+            _ => false,
+        }
+    }
+
+    pub fn is_tainted(&self) -> bool {
+        matches!(self, Value::Tainted(_))
+    }
+
+    pub fn untaint(&self) -> &Value {
+        match self {
+            Value::Tainted(inner) => inner.untaint(),
+            other => other,
+        }
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -37,6 +63,8 @@ impl fmt::Display for Value {
             Value::Float(x) => write!(f, "{x}"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Str(s) => write!(f, "{s}"),
+            Value::Secret(_) => write!(f, "[REDACTED]"),
+            Value::Tainted(inner) => write!(f, "{inner}"),
             Value::Unit => write!(f, "()"),
             Value::List(items) => {
                 let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
@@ -164,6 +192,11 @@ pub struct SharedEngine {
     pub trace: Mutex<Vec<TraceEvent>>,
     pub stdout: Mutex<Vec<String>>,
     pub seq: AtomicU64,
+    pub steps_executed: AtomicU64,
+    pub max_steps: u64,
+    pub max_call_depth: usize,
+    pub max_trace_events: usize,
+    pub max_agents: usize,
 }
 
 impl SharedEngine {
@@ -174,6 +207,11 @@ impl SharedEngine {
             trace: Mutex::new(Vec::new()),
             stdout: Mutex::new(Vec::new()),
             seq: AtomicU64::new(1),
+            steps_executed: AtomicU64::new(0),
+            max_steps: 5_000_000,
+            max_call_depth: 256,
+            max_trace_events: 50_000,
+            max_agents: 1_024,
         })
     }
 
@@ -183,7 +221,12 @@ impl SharedEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        self.trace.lock().unwrap().push(TraceEvent {
+        let mut trace = self.trace.lock().unwrap();
+        if trace.len() >= self.max_trace_events {
+            let drain_count = self.max_trace_events / 10;
+            trace.drain(0..drain_count.max(1));
+        }
+        trace.push(TraceEvent {
             seq,
             timestamp_ms: ts,
             kind: kind.to_string(),
@@ -215,6 +258,7 @@ impl SharedEngine {
 pub struct Vm {
     pub engine: Arc<SharedEngine>,
     pub cap_stack: Vec<CapabilityFrame>,
+    pub call_depth: usize,
 }
 
 impl Vm {
@@ -222,11 +266,16 @@ impl Vm {
         Self {
             engine: SharedEngine::new(module),
             cap_stack: vec![CapabilityFrame::default()],
+            call_depth: 0,
         }
     }
 
     pub fn with_shared(engine: Arc<SharedEngine>, cap_stack: Vec<CapabilityFrame>) -> Self {
-        Self { engine, cap_stack }
+        Self {
+            engine,
+            cap_stack,
+            call_depth: 0,
+        }
     }
 
     fn current_caps(&self) -> &CapabilityFrame {
@@ -262,6 +311,22 @@ impl Vm {
     }
 
     pub fn exec_fn(&mut self, fn_idx: usize, args: Vec<Value>) -> Result<Value, RuntimeError> {
+        if self.call_depth >= self.engine.max_call_depth {
+            return Err(RuntimeError {
+                message: format!(
+                    "security limit: max call depth ({}) exceeded",
+                    self.engine.max_call_depth
+                ),
+                line: 0,
+            });
+        }
+        self.call_depth += 1;
+        let res = self.exec_fn_inner(fn_idx, args);
+        self.call_depth -= 1;
+        res
+    }
+
+    fn exec_fn_inner(&mut self, fn_idx: usize, args: Vec<Value>) -> Result<Value, RuntimeError> {
         let func = self.engine.module.functions[fn_idx].clone();
         if args.len() != func.arity {
             return Err(RuntimeError {
@@ -282,6 +347,16 @@ impl Vm {
         let mut ip = 0usize;
 
         while ip < func.code.len() {
+            let step = self.engine.steps_executed.fetch_add(1, Ordering::Relaxed);
+            if step >= self.engine.max_steps {
+                return Err(RuntimeError {
+                    message: format!(
+                        "security limit: VM execution step budget ({}) exceeded",
+                        self.engine.max_steps
+                    ),
+                    line: func.lines.get(ip).copied().unwrap_or(0),
+                });
+            }
             let line = func.lines.get(ip).copied().unwrap_or(0);
             let op = &func.code[ip];
             ip += 1;
@@ -964,10 +1039,17 @@ impl Vm {
                 }
             }
             ProviderSpec::LlmHttp { url, model: http_model } => {
+                validate_https_url(&url, line)?;
                 let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
                 if api_key.is_empty() {
                     return Err(RuntimeError {
                         message: "Llm.Http requires OPENAI_API_KEY environment variable".into(),
+                        line,
+                    });
+                }
+                if api_key.contains('\n') || api_key.contains('\r') || api_key.contains('"') {
+                    return Err(RuntimeError {
+                        message: "security error: invalid characters in OPENAI_API_KEY".into(),
                         line,
                     });
                 }
@@ -978,24 +1060,40 @@ impl Vm {
                     escape_json(system),
                     escape_json(prompt)
                 );
-                let out = Command::new("curl")
+                // Pass secret header via stdin (--config -) so ps / /proc/<pid>/cmdline never leaks API keys
+                let mut child = Command::new("curl")
                     .args([
                         "-fsSL",
+                        "--proto",
+                        "=https",
+                        "--max-time",
+                        "30",
+                        "--config",
+                        "-",
                         "-X",
                         "POST",
                         &url,
                         "-H",
                         "Content-Type: application/json",
-                        "-H",
-                        &format!("Authorization: Bearer {api_key}"),
                         "-d",
                         &body,
                     ])
-                    .output()
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
                     .map_err(|e| RuntimeError {
                         message: format!("failed to invoke curl for Llm.Http: {e}"),
                         line,
                     })?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let cfg = format!("header = \"Authorization: Bearer {api_key}\"\n");
+                    let _ = stdin.write_all(cfg.as_bytes());
+                }
+                let out = child.wait_with_output().map_err(|e| RuntimeError {
+                    message: format!("Llm.Http wait failed: {e}"),
+                    line,
+                })?;
                 if !out.status.success() {
                     return Err(RuntimeError {
                         message: format!(
@@ -1134,13 +1232,91 @@ impl Vm {
         line: usize,
     ) -> Result<Value, RuntimeError> {
         match (module, method) {
+            ("Secret", "wrap") => {
+                let s = args.first().map(|v| match v {
+                    Value::Secret(inner) => inner.clone(),
+                    other => other.to_string(),
+                }).unwrap_or_default();
+                Ok(Value::Secret(s))
+            }
+            ("Secret", "redact") => {
+                let val = args.first().cloned().unwrap_or(Value::Unit);
+                match val {
+                    Value::Secret(_) => Ok(Value::Str("[REDACTED]".into())),
+                    other => Ok(Value::Str(other.to_string())),
+                }
+            }
+            ("Security", "taint") => {
+                let val = args.first().cloned().unwrap_or(Value::Unit);
+                Ok(Value::Tainted(Box::new(val)))
+            }
+            ("Security", "is_tainted") => {
+                let b = args.first().is_some_and(|v| v.is_tainted());
+                Ok(Value::Bool(b))
+            }
+            ("Security", "sanitize_path") => {
+                let raw = args
+                    .first()
+                    .map(|v| v.untaint().to_string())
+                    .unwrap_or_default();
+                let clean = sanitize_relative_path(&raw, line)?;
+                Ok(Value::Str(clean))
+            }
+            ("Security", "sanitize_url") => {
+                let raw = args
+                    .first()
+                    .map(|v| v.untaint().to_string())
+                    .unwrap_or_default();
+                validate_https_url(&raw, line)?;
+                Ok(Value::Str(raw))
+            }
+            ("Security", "audit") => {
+                if args.first().is_some_and(|v| v.is_tainted()) {
+                    return Err(RuntimeError {
+                        message: "security error: tainted path passed to Security.audit".into(),
+                        line,
+                    });
+                }
+                let raw_path = args.first().map(|v| v.to_string()).unwrap_or_else(|| ".".into());
+                let os_spec = args.get(1).map(|v| v.to_string()).unwrap_or_else(|| "all".into());
+                let target_os = korus_security::TargetOs::parse_list(&os_spec).map_err(|e| RuntimeError {
+                    message: e,
+                    line,
+                })?;
+                let resolved = match &self.current_caps().fs {
+                    ProviderSpec::FsDisk(root) => safe_join(root, &raw_path, line)?,
+                    _ => PathBuf::from(&raw_path),
+                };
+                let report = korus_security::audit_path(&resolved, &target_os).map_err(|e| RuntimeError {
+                    message: e,
+                    line,
+                })?;
+                self.engine.record(
+                    "security_audit",
+                    "Security",
+                    format!("target={}, findings={}", resolved.display(), report.findings.len()),
+                );
+                Ok(Value::Str(report.to_json()))
+            }
             ("Llm", "complete") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: cannot send Secret value to Llm.complete".into(),
+                        line,
+                    });
+                }
                 let agent = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let prompt = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 let reply = self.invoke_llm(&agent, "", "default", &prompt, line)?;
                 Ok(Value::Str(reply))
             }
             ("Llm", "chat") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: cannot send Secret value to Llm.chat".into(),
+                        line,
+                    });
+                }
                 let agent = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let sys = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 let prompt = args.get(2).map(|v| v.to_string()).unwrap_or_default();
@@ -1166,6 +1342,7 @@ impl Vm {
                     .first()
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".into());
+                validate_https_url(&url, line)?;
                 let model = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 Ok(Value::Provider(ProviderSpec::LlmHttp { url, model }))
             }
@@ -1180,10 +1357,17 @@ impl Vm {
                 Ok(Value::Provider(ProviderSpec::FsDisk(root)))
             }
             ("Fs", "read") => {
+                if args.first().is_some_and(|v| v.is_tainted()) {
+                    return Err(RuntimeError {
+                        message: "security error: tainted path passed to Fs.read; call Security.sanitize_path first".into(),
+                        line,
+                    });
+                }
                 let path = args.first().map(|v| v.to_string()).unwrap_or_default();
                 self.engine.record("fs_read", "Fs", &path);
                 match &self.current_caps().fs {
                     ProviderSpec::FsMemory(map) => {
+                        let _ = sanitize_relative_path(&path, line)?;
                         map.lock()
                             .unwrap()
                             .get(&path)
@@ -1209,11 +1393,24 @@ impl Vm {
                 }
             }
             ("Fs", "write") => {
+                if args.first().is_some_and(|v| v.is_tainted()) {
+                    return Err(RuntimeError {
+                        message: "security error: tainted path passed to Fs.write; call Security.sanitize_path first".into(),
+                        line,
+                    });
+                }
+                if args.get(1).is_some_and(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: cannot write Secret value to Fs.write".into(),
+                        line,
+                    });
+                }
                 let path = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let body = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 self.engine.record("fs_write", "Fs", format!("{path} ({} bytes)", body.len()));
                 match &self.current_caps().fs {
                     ProviderSpec::FsMemory(map) => {
+                        let _ = sanitize_relative_path(&path, line)?;
                         map.lock().unwrap().insert(path, body);
                         Ok(Value::Bool(true))
                     }
@@ -1238,9 +1435,16 @@ impl Vm {
                 }
             }
             ("Fs", "exists") => {
+                if args.first().is_some_and(|v| v.is_tainted()) {
+                    return Err(RuntimeError {
+                        message: "security error: tainted path passed to Fs.exists; call Security.sanitize_path first".into(),
+                        line,
+                    });
+                }
                 let path = args.first().map(|v| v.to_string()).unwrap_or_default();
                 match &self.current_caps().fs {
                     ProviderSpec::FsMemory(map) => {
+                        let _ = sanitize_relative_path(&path, line)?;
                         Ok(Value::Bool(map.lock().unwrap().contains_key(&path)))
                     }
                     ProviderSpec::FsDisk(root) => {
@@ -1270,6 +1474,12 @@ impl Vm {
                 _ => Ok(Value::Int(0)),
             },
             ("Trace", "emit") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: cannot emit Secret value into Trace".into(),
+                        line,
+                    });
+                }
                 let event = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let detail = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 self.engine.record(&event, "user_trace", detail);
@@ -1288,17 +1498,160 @@ impl Vm {
     }
 }
 
+pub fn validate_https_url(url: &str, line: usize) -> Result<(), RuntimeError> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(RuntimeError {
+            message: format!("unsafe URL contains whitespace or control chars: `{url}`"),
+            line,
+        });
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://") {
+        return Err(RuntimeError {
+            message: format!("security error: only HTTPS URLs are allowed (got `{url}`)"),
+            line,
+        });
+    }
+    let rest = &lower["https://".len()..];
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .split('@')
+        .last()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let blocked = host.is_empty()
+        || host == "localhost"
+        || host == "0.0.0.0"
+        || host == "::1"
+        || host.starts_with("127.")
+        || host.starts_with("169.254.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || is_rfc1918_172(host);
+    if blocked {
+        return Err(RuntimeError {
+            message: format!("security error (SSRF blocked): private/loopback/metadata host `{host}` rejected"),
+            line,
+        });
+    }
+    Ok(())
+}
+
+fn is_rfc1918_172(host: &str) -> bool {
+    let mut parts = host.split('.');
+    if let (Some("172"), Some(second), Some(_), Some(_)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        if let Ok(n) = second.parse::<u8>() {
+            return (16..=31).contains(&n);
+        }
+    }
+    false
+}
+
+pub fn sanitize_relative_path(raw: &str, line: usize) -> Result<String, RuntimeError> {
+    if raw.contains('\0') {
+        return Err(RuntimeError {
+            message: "unsafe null byte in path rejected".into(),
+            line,
+        });
+    }
+    if raw.contains('\\') || raw.starts_with("//") {
+        return Err(RuntimeError {
+            message: format!("unsafe backslash/UNC path rejected: `{raw}`"),
+            line,
+        });
+    }
+    if raw.len() >= 2 && raw.as_bytes()[1] == b':' && raw.as_bytes()[0].is_ascii_alphabetic() {
+        return Err(RuntimeError {
+            message: format!("unsafe Windows drive prefix rejected: `{raw}`"),
+            line,
+        });
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(RuntimeError {
+                message: format!("unsafe path traversal rejected: `{raw}`"),
+                line,
+            });
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(RuntimeError {
+                message: format!("unsafe Windows reserved device filename rejected: `{seg}`"),
+                line,
+            });
+        }
+        parts.push(seg);
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
 fn safe_join(root: &Path, rel: &str, line: usize) -> Result<PathBuf, RuntimeError> {
+    let _ = sanitize_relative_path(rel, line)?;
     let p = Path::new(rel);
     let mut clean = root.to_path_buf();
     for comp in p.components() {
         match comp {
             Component::Normal(s) => clean.push(s),
-            Component::CurDir => {}
-            Component::RootDir => {}
+            Component::CurDir | Component::RootDir => {}
             Component::ParentDir | Component::Prefix(_) => {
                 return Err(RuntimeError {
                     message: format!("unsafe path traversal rejected: `{rel}`"),
+                    line,
+                });
+            }
+        }
+    }
+    // Verify symlink containment when root exists
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        let mut probe = clean.as_path();
+        while !probe.exists() {
+            match probe.parent() {
+                Some(parent) => probe = parent,
+                None => break,
+            }
+        }
+        if let Ok(canon_probe) = fs::canonicalize(probe) {
+            if !canon_probe.starts_with(&canon_root) {
+                return Err(RuntimeError {
+                    message: format!("security error: symlink escape outside sandbox root rejected for `{rel}`"),
                     line,
                 });
             }

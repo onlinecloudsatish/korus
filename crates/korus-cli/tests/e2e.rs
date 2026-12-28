@@ -59,7 +59,7 @@ fn e2e_cli_checks_and_tests_all_examples() {
         String::from_utf8_lossy(&test_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&test_out.stdout);
-    assert!(stdout.contains("5 passed, 0 failed"));
+    assert!(stdout.contains("6 passed, 0 failed"), "got:\n{stdout}");
 }
 
 #[test]
@@ -210,4 +210,159 @@ fn e2e_enforces_max_turns_and_path_traversal_and_retry() {
     .unwrap();
     assert_eq!(val, Value::Int(12));
     assert!(trace.contains("retry_attempt"));
+}
+
+#[test]
+fn e2e_secret_leak_and_taint_sink_blocked_statically() {
+    let secret_interp = eval_korus(
+        r#"
+        fn main() -> Str {
+            let s = Secret.wrap("top-secret")
+            "leaked: ${s}"
+        }
+        "#,
+        "main",
+    );
+    assert!(secret_interp
+        .unwrap_err()
+        .contains("information-flow leak"));
+
+    let secret_print = eval_korus(
+        r#"
+        fn main() {
+            let s = Secret.wrap("top-secret")
+            println(s)
+        }
+        "#,
+        "main",
+    );
+    assert!(secret_print
+        .unwrap_err()
+        .contains("information-flow leak"));
+
+    let secret_llm = eval_korus(
+        r#"
+        fn main() -> Str needs { Llm } {
+            let s = Secret.wrap("top-secret")
+            Llm.complete("Bot", s)
+        }
+        "#,
+        "main",
+    );
+    assert!(secret_llm
+        .unwrap_err()
+        .contains("information-flow leak"));
+
+    let tainted_fs = eval_korus(
+        r#"
+        fn main() -> Str needs { Fs } {
+            let p = Security.taint("/etc/passwd")
+            Fs.read(p)
+        }
+        "#,
+        "main",
+    );
+    assert!(tainted_fs.unwrap_err().contains("taint violation"));
+}
+
+#[test]
+fn e2e_runtime_blocks_ssrf_windows_devices_and_infinite_loops() {
+    let ssrf_meta = eval_korus(
+        r#"
+        fn main() {
+            let _ = Llm.Http("https://169.254.169.254/latest/meta-data/", "gpt-4")
+        }
+        "#,
+        "main",
+    );
+    assert!(ssrf_meta.unwrap_err().contains("SSRF blocked"));
+
+    let http_plain = eval_korus(
+        r#"
+        fn main() {
+            let _ = Llm.Http("http://api.example.com/v1/chat", "gpt-4")
+        }
+        "#,
+        "main",
+    );
+    assert!(http_plain.unwrap_err().contains("only HTTPS URLs are allowed"));
+
+    let win_dev = eval_korus(
+        r#"
+        fn main() -> Bool needs { Fs } {
+            provide { Fs: Fs.Memory() } {
+                Fs.write("/CON.txt", "x")
+            }
+        }
+        "#,
+        "main",
+    );
+    assert!(win_dev
+        .unwrap_err()
+        .contains("Windows reserved device filename rejected"));
+
+    let win_drive = eval_korus(
+        r#"
+        fn main() -> Str needs { Fs } {
+            provide { Fs: Fs.Memory() } {
+                Fs.read("C:\\Windows\\win.ini")
+            }
+        }
+        "#,
+        "main",
+    );
+    assert!(win_drive.unwrap_err().contains("rejected"));
+
+    let inf_loop = eval_korus(
+        r#"
+        fn main() {
+            while true {
+            }
+        }
+        "#,
+        "main",
+    );
+    assert!(inf_loop
+        .unwrap_err()
+        .contains("VM execution step budget"));
+}
+
+#[test]
+fn e2e_cli_audit_finds_cross_os_loopholes_with_proof() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let target_dir = std::env::temp_dir().join("korus_e2e_audit_target");
+    let proof_path = std::env::temp_dir().join("korus_e2e_proof.json");
+    let _ = fs::remove_dir_all(&target_dir);
+    let _ = fs::remove_file(&proof_path);
+    fs::create_dir_all(&target_dir).unwrap();
+
+    fs::write(
+        target_dir.join("vuln.py"),
+        "import os\npassword = \"hunter2\"\nos.system(f\"cmd /c dir {user_arg}\")\n",
+    )
+    .unwrap();
+
+    let audit_out = Command::new(bin)
+        .arg("audit")
+        .arg(&target_dir)
+        .arg("--os")
+        .arg("linux,macos,windows")
+        .arg("--proof")
+        .arg(&proof_path)
+        .arg("--strict")
+        .output()
+        .expect("run korus audit");
+
+    assert!(
+        !audit_out.status.success(),
+        "expected --strict to fail on vulnerable project"
+    );
+    let proof_json = fs::read_to_string(&proof_path).expect("proof json written");
+    assert!(proof_json.contains("\"rule_id\": \"KOR-SEC-001\""));
+    assert!(proof_json.contains("\"rule_id\": \"KOR-SEC-003\""));
+    assert!(proof_json.contains("\"proof_witness\""));
+    assert!(proof_json.contains("\"windows\""));
+
+    let _ = fs::remove_dir_all(&target_dir);
+    let _ = fs::remove_file(&proof_path);
 }

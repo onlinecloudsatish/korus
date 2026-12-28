@@ -1,0 +1,40 @@
+agent SecurityAuditor {
+    model: "deterministic"
+    needs { Llm, Fs }
+    allows { max_turns: 4 }
+    system: "Analyze cross-OS security proof reports and propose fixes."
+}
+
+workflow verify_security_and_audit(raw_user_path: Str, raw_api_key: Str) -> Str needs { Llm, Fs, Trace } {
+    // 1. Protect secret credentials with Secret<T>
+    let api_key: Secret<Str> = Secret.wrap(raw_api_key)
+    let safe_label = Secret.redact(api_key)
+    Trace.emit("secret_protected", "key=${safe_label}")
+
+    // 2. Mark external user input as Tainted<T> and sanitize before touching Fs
+    let untrusted: Tainted<Str> = Security.taint(raw_user_path)
+    let clean_path = Security.sanitize_path(untrusted)
+    Fs.write(clean_path, "safe payload")
+
+    // 3. Validate external HTTPS URL (blocks SSRF / metadata / localhost)
+    let safe_url = Security.sanitize_url("https://api.example.com/v1/chat")
+    Trace.emit("url_verified", safe_url)
+
+    // 4. Audit a project across Linux, macOS, and Windows and summarize with agent
+    let proof_json = Security.audit(".", "linux,macos,windows")
+    let auditor = spawn SecurityAuditor
+    ask auditor <- "review security proof summary: ${safe_label}"
+}
+
+test "zero-leak secret protection and cross-OS security audit" {
+    provide {
+        Llm: Llm.Scripted(["AUDIT CLEAN: zero leaks verified"]),
+        Fs: Fs.Memory(),
+        Trace: Trace.Ledger()
+    } {
+        let out = verify_security_and_audit("/reports/audit.txt", "sk-super-secret-value")
+        assert out == "AUDIT CLEAN: zero leaks verified"
+        let saved = Fs.read("/reports/audit.txt")
+        assert saved == "safe payload"
+    }
+}

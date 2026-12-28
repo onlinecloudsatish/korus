@@ -25,6 +25,7 @@ dependencies = [
  "korus-lexer",
  "korus-parser",
  "korus-runtime",
+ "korus-security",
  "korus-sema",
 ]
 
@@ -45,7 +46,12 @@ name = "korus-runtime"
 version = "0.1.0"
 dependencies = [
  "korus-bytecode",
+ "korus-security",
 ]
+
+[[package]]
+name = "korus-security"
+version = "0.1.0"
 
 [[package]]
 name = "korus-sema"

@@ -20,6 +20,7 @@ fn main() {
         "check" => cmd_check(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "test" => cmd_test(&args[2..]),
+        "audit" => cmd_audit(&args[2..]),
         "disasm" => cmd_disasm(&args[2..]),
         "new" => cmd_new(&args[2..]),
         "repl" => cmd_repl(),
@@ -47,6 +48,8 @@ fn print_help() {
            korus run <file.kor> [--fn NAME] [--trace OUT.json]\n\
                                                   Compile and execute workflow/main\n\
            korus test <file_or_dir>               Run all Korus `test` blocks\n\
+           korus audit <path> [--os linux,macos,windows|all] [--proof OUT.json] [--strict]\n\
+                                                  Scan project for cross-OS loopholes & generate proofs\n\
            korus disasm <file.kor>                Print compiled VM bytecode\n\
            korus new <project_dir>                Scaffold a new Korus project\n\
            korus repl                             Interactive Korus agent shell\n\
@@ -376,4 +379,67 @@ fn cmd_repl() -> i32 {
         }
     }
     0
+}
+
+fn cmd_audit(args: &[String]) -> i32 {
+    let mut target = ".".to_string();
+    let mut os_spec = "all".to_string();
+    let mut proof_out: Option<String> = None;
+    let mut strict = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--os" if i + 1 < args.len() => {
+                os_spec = args[i + 1].clone();
+                i += 2;
+            }
+            "--proof" if i + 1 < args.len() => {
+                proof_out = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown audit flag `{flag}`");
+                return 1;
+            }
+            path => {
+                target = path.to_string();
+                i += 1;
+            }
+        }
+    }
+
+    let target_os = match korus_security::TargetOs::parse_list(&os_spec) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ERR: {e}");
+            return 1;
+        }
+    };
+
+    let report = match korus_security::audit_path(Path::new(&target), &target_os) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERR: {e}");
+            return 1;
+        }
+    };
+
+    println!("{}", report.format_human());
+    if let Some(p) = proof_out {
+        if let Err(e) = fs::write(&p, report.to_json()) {
+            eprintln!("failed to write proof JSON to {p}: {e}");
+            return 1;
+        }
+        println!("Proof report saved to {p}");
+    }
+
+    if strict && report.has_high_or_critical() {
+        1
+    } else {
+        0
+    }
 }

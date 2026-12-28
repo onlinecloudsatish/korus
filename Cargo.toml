@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/korus-lexer",
+    "crates/korus-ast",
+    "crates/korus-parser",
+    "crates/korus-sema",
+    "crates/korus-bytecode",
+    "crates/korus-runtime",
+    "crates/korus-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Korus Language Authors"]

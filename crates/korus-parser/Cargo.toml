@@ -1,0 +1,9 @@
+[package]
+name = "korus-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+korus-lexer = { path = "../korus-lexer" }
+korus-ast = { path = "../korus-ast" }

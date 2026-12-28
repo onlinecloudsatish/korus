@@ -1,0 +1,8 @@
+[package]
+name = "korus-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+korus-bytecode = { path = "../korus-bytecode" }

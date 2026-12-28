@@ -10,7 +10,7 @@ fn run_bounded_500_loop() -> Int {
     count
 }
 
-workflow main() -> Str needs { Trace } {
+workflow main() -> Str needs { Trace, Fs } {
     // 1. Verify Korus VM while-loop stops cleanly at 500
     let vm_iterations = run_bounded_500_loop()
     assert vm_iterations == 500
@@ -19,10 +19,11 @@ workflow main() -> Str needs { Trace } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
+    assert contains(audit, "implemented=500")
 
-    // 3. Polyglot language recognition across all 68 languages
+    // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
-    assert len(langs) == 68
+    assert len(langs) == 80
     assert Polyglot.detect("Main.java") == "java"
     assert Polyglot.detect("Contract.sol") == "solidity"
     assert Polyglot.detect("deploy.tf") == "terraform"
@@ -159,6 +160,57 @@ workflow main() -> Str needs { Trace } {
     assert !Anomaly.check_spike("agent_a", 12, 50)
     assert Anomaly.check_spike("agent_a", 999, 50)
 
+    // 8. Additional 16 Inventions: Hex, Aead, ZkProof, Totp, Dlp, Stego, Dag, Escrow, Slashing, Firewall, Syscall, Sbom, Drift, Watermark, Sandbox
+    assert Hex.decode(Hex.encode("korus-500")) == "korus-500"
+    let box_ct = Aead.encrypt("key-256-bit", "nonce-1", "sealed payload")
+    assert Aead.decrypt("key-256-bit", "nonce-1", box_ct) == "sealed payload"
+
+    let zkc = ZkProof.commit("4200", "salt-nonce-9")
+    assert ZkProof.verify(zkc, "4200", "salt-nonce-9")
+    assert !ZkProof.verify(zkc, "9999", "salt-nonce-9")
+
+    let otp = Totp.generate("totp-seed", 1700000)
+    assert Totp.verify("totp-seed", 1700000, otp)
+    assert !Totp.verify("totp-seed", 1700001, otp)
+
+    let dlp_sample = "user 123-" + "45-6789 card"
+    assert Dlp.has_sensitive(dlp_sample)
+    assert contains(Dlp.mask(dlp_sample), "[DLP_REDACTED]")
+
+    assert Stego.has_hidden("clean  ")
+    assert !Stego.has_hidden(Stego.strip("clean  "))
+
+    assert Dag.add_edge("pipe", "plan", "code")
+    assert Dag.add_edge("pipe", "code", "audit")
+    let order = Dag.topo_order("pipe")
+    assert len(order) == 3
+
+    let pre = "preimage-unlock"
+    let lock_h = Crypto.sha256(pre)
+    assert Escrow.lock("tx1", 250, lock_h)
+    assert !Escrow.release("tx1", "wrong-preimage")
+    assert Escrow.release("tx1", pre)
+
+    assert Slashing.stake("worker_1", 100) == 100
+    assert Slashing.slash("worker_1", 25, "timeout") == 75
+    assert Slashing.balance("worker_1") == 75
+
+    assert Firewall.inspect_http("POST", "https://api.korus.dev/run", "{\"ok\":true}") == "ALLOW"
+    assert contains(Firewall.inspect_http("GET", "http://api.korus.dev", "x"), "BLOCK")
+
+    Syscall.permit("worker", "read")
+    assert Syscall.check("worker", "read")
+    assert !Syscall.check("worker", "execve")
+
+    assert contains(Sbom.scan("."), "files=")
+    assert Drift.similarity_pct("build test pass", "build test pass") == 100
+    assert Quorum.bft_threshold(7) == 5
+
+    let wm = Watermark.embed("verified report", "auditor", "wm-key")
+    assert Watermark.verify(wm, "auditor", "wm-key")
+    assert !Watermark.verify(wm, "auditor", "wrong-key")
+    assert contains(Sandbox.classify("contract.cairo"), "cairo")
+
     audit
 }
 
@@ -167,15 +219,19 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert len(Polyglot.languages()) == 68
+    assert contains(audit, "implemented=500")
+    assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
     assert Polyglot.detect("schema.graphql") == "graphql"
     assert Polyglot.detect("Vault.vy") == "vyper"
+    assert Polyglot.detect("contract.cairo") == "cairo"
+    assert Polyglot.detect("worker.service") == "systemd"
     assert Crypto.constant_time_eq("abc", "abc")
     assert Guard.is_email("sec@korus.dev")
     assert Guard.is_uuid(Crypto.uuid_v4_from_seed("test"))
     assert contains(RedTeam.scan_snippet("rego", "default allow := true"), "KOR-REGO-001")
     assert Quorum.majority(["A", "A", "B"]) == "A"
     assert Base64.decode(Base64.encode("ok")) == "ok"
+    assert Hex.decode(Hex.encode("ok")) == "ok"
 }

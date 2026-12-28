@@ -1,3 +1,5 @@
+mod tools;
+
 use korus_bytecode::{compile_program, CompiledModule};
 use korus_parser::Parser;
 use korus_runtime::{Value, Vm};
@@ -34,6 +36,10 @@ fn main() {
         "doc" => cmd_doc(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "doctor" => cmd_doctor(),
+        "compile" => tools::cmd_compile(&args[2..]),
+        "lsp" => tools::cmd_lsp(),
+        "pkg" => tools::cmd_pkg(&args[2..]),
+        "sandbox" => tools::cmd_sandbox(&args[2..]),
         "help" | "--help" | "-h" => {
             print_help();
             0
@@ -56,12 +62,17 @@ fn print_help() {
            korus check <file_or_dir> [--cache]    Type, capability, and protocol check\n\
            korus run <file.kor> [--fn NAME] [--trace OUT.json]\n\
                                                   Compile and execute workflow/main\n\
+           korus compile <file.kor> [--out BIN] [--emit-c FILE.c]\n\
+                                                  Compile Korus AST ahead-of-time to native binary via C99\n\
            korus test <file_or_dir>               Run all Korus `test` blocks\n\
            korus fuzz <file_or_dir> [--runs N]    Run property-based fuzz tests with shrinking\n\
            korus audit <path> [--os linux,macos,windows|all] [--format human|json|sarif|md] [--proof OUT] [--strict]\n\
                                                   Scan project for cross-OS loopholes & generate proofs\n\
            korus simulate <file.kor> --os <linux|macos|windows> [--fn NAME]\n\
                                                   Run workflow inside simulated OS filesystem\n\
+           korus sandbox <file.kor> [--out FILE]  Generate Linux seccomp, macOS Seatbelt & Windows ACL profiles\n\
+           korus pkg <init|lock|verify> [dir]     Manage SHA-256 + PqSig WOTS signed package lockfiles\n\
+           korus lsp                              Start JSON-RPC 2.0 Language Server on stdio\n\
            korus trace-view <trace.json>          Verify SHA-256 trace chain & render sequence diagram\n\
            korus disasm <file.kor>                Print compiled VM bytecode\n\
            korus new <project_dir>                Scaffold a new Korus project\n\

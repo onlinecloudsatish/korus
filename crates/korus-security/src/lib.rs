@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod dataflow;
 pub mod features;
 pub mod languages;
 pub mod rules;
@@ -333,6 +334,8 @@ fn analyze_file(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    dataflow::analyze_dataflow(&file_str, &content, target_os, out);
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;

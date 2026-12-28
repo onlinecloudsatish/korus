@@ -529,7 +529,11 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 500"));
+    assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
+    assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
+    assert!(feat_stdout.contains("KOR-F100"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
     // 2. Verify `korus languages` covers 35+ popular languages
@@ -691,7 +695,7 @@ fn e2e_all_58_backend_languages_and_quarantine_inventions() {
         .expect("run korus languages");
     assert!(lang_out.status.success());
     let lang_stdout = String::from_utf8_lossy(&lang_out.stdout);
-    assert!(lang_stdout.contains("(68)"), "expected 68 languages:\n{lang_stdout}");
+    assert!(lang_stdout.contains("(80)"), "expected 80 languages:\n{lang_stdout}");
     for backend in [
         "Groovy / Jenkinsfile",
         "Clojure",
@@ -807,7 +811,7 @@ fn e2e_cli_fmt_doc_bench_doctor_and_fullstack_web3_rego() {
     assert!(doc_health.status.success());
     let dr_out = String::from_utf8_lossy(&doc_health.stdout);
     assert!(dr_out.contains("STATUS: HEALTHY"));
-    assert!(dr_out.contains("Supported Languages : 68"));
+    assert!(dr_out.contains("Supported Languages : 80"));
 
     // 2. Verify `korus fmt` and `--check`
     let fmt_file = std::env::temp_dir().join("korus_e2e_fmt.kor");
@@ -982,5 +986,175 @@ fn e2e_future_cyber_defenses_quantum_trojan_mcp_and_replay() {
     }
 
     let _ = fs::remove_dir_all(&fut_dir);
+    let _ = fs::remove_file(&proof_path);
+}
+
+#[test]
+fn e2e_full_500_capacity_aot_compile_lsp_pkg_sandbox_dataflow_and_16_inventions() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let root = repo_root();
+
+    // 1. Native C99 AOT compilation + real native binary execution
+    let kor_src = std::env::temp_dir().join("korus_e2e_aot.kor");
+    let c_out = std::env::temp_dir().join("korus_e2e_aot.c");
+    let bin_out = std::env::temp_dir().join("korus_e2e_aot_bin");
+    let _ = fs::remove_file(&kor_src);
+    let _ = fs::remove_file(&c_out);
+    let _ = fs::remove_file(&bin_out);
+
+    fs::write(
+        &kor_src,
+        "fn sum_to(n: Int) -> Int {\n    let mut s = 0\n    for i in 1..n {\n        s += i\n    }\n    s\n}\nfn main() -> Int {\n    sum_to(101)\n}\n",
+    )
+    .unwrap();
+    let cmp_out = Command::new(bin)
+        .args([
+            "compile",
+            kor_src.to_str().unwrap(),
+            "--emit-c",
+            c_out.to_str().unwrap(),
+            "--out",
+            bin_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run korus compile");
+    assert!(
+        cmp_out.status.success(),
+        "korus compile failed:\n{}",
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+    let native_res = Command::new(&bin_out).output().expect("execute compiled native binary");
+    assert!(native_res.status.success());
+    assert_eq!(String::from_utf8_lossy(&native_res.stdout).trim(), "5050");
+    let _ = fs::remove_file(&kor_src);
+    let _ = fs::remove_file(&c_out);
+    let _ = fs::remove_file(&bin_out);
+
+    // 2. JSON-RPC 2.0 `korus lsp` over stdio framing
+    let mut child = Command::new(bin)
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn korus lsp");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let reqs = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad.kor\",\"text\":\"fn f() -> Int { unknown_sym }\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
+        ];
+        for r in reqs {
+            let frame = format!("Content-Length: {}\r\n\r\n{}", r.len(), r);
+            stdin.write_all(frame.as_bytes()).unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    let lsp_out = child.wait_with_output().expect("wait lsp");
+    assert!(lsp_out.status.success());
+    let lsp_stdout = String::from_utf8_lossy(&lsp_out.stdout);
+    assert!(lsp_stdout.contains("korus-lsp"));
+    assert!(lsp_stdout.contains("textDocument/publishDiagnostics"));
+    assert!(lsp_stdout.contains("undefined identifier"));
+    assert!(lsp_stdout.contains("Korus Typed Effect Symbol"));
+
+    // 3. PQ-signed `korus pkg` init -> lock -> verify -> tamper fail
+    let pkg_dir = std::env::temp_dir().join("korus_e2e_pkg_test");
+    let _ = fs::remove_dir_all(&pkg_dir);
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(pkg_dir.join("app.kor"), "fn main() -> Int { 42 }\n").unwrap();
+
+    assert!(Command::new(bin).args(["pkg", "init", pkg_dir.to_str().unwrap()]).output().unwrap().status.success());
+    assert!(Command::new(bin).args(["pkg", "lock", pkg_dir.to_str().unwrap()]).output().unwrap().status.success());
+    let ver_ok = Command::new(bin).args(["pkg", "verify", pkg_dir.to_str().unwrap()]).output().unwrap();
+    assert!(ver_ok.status.success(), "pkg verify failed:\n{}", String::from_utf8_lossy(&ver_ok.stderr));
+    assert!(String::from_utf8_lossy(&ver_ok.stdout).contains("WOTS-SHA256 PQC signature valid"));
+
+    fs::write(pkg_dir.join("app.kor"), "fn main() -> Int { 999 }\n").unwrap();
+    let ver_tamper = Command::new(bin).args(["pkg", "verify", pkg_dir.to_str().unwrap()]).output().unwrap();
+    assert!(!ver_tamper.status.success(), "expected pkg verify to fail after file tampering");
+    let _ = fs::remove_dir_all(&pkg_dir);
+
+    // 4. Cross-OS Sandbox Profile Generator (`korus sandbox`)
+    let showcase = root.join("examples/inventions_showcase.kor");
+    let sb_out = Command::new(bin).args(["sandbox", showcase.to_str().unwrap()]).output().unwrap();
+    assert!(sb_out.status.success());
+    let sb_json = String::from_utf8_lossy(&sb_out.stdout);
+    assert!(sb_json.contains("linux_seccomp_landlock"));
+    assert!(sb_json.contains("macos_seatbelt_sb"));
+    assert!(sb_json.contains("windows_appcontainer"));
+
+    // 5. Runtime tamper & cycle error paths for Aead & Dag
+    let aead_err = eval_korus(
+        "fn main() -> Str {\n  let c = Aead.encrypt(\"good\", \"n\", \"hi\")\n  Aead.decrypt(\"bad\", \"n\", c)\n}\n",
+        "main",
+    );
+    assert!(aead_err.unwrap_err().contains("AEAD authentication failed"));
+
+    let dag_err = eval_korus(
+        "fn main() -> List<Str> {\n  assert Dag.add_edge(\"cyc\", \"A\", \"B\")\n  assert Dag.add_edge(\"cyc\", \"B\", \"A\")\n  Dag.topo_order(\"cyc\")\n}\n",
+        "main",
+    );
+    assert!(dag_err.unwrap_err().contains("dependency cycle"));
+
+    // 6. Dataflow KOR-DF-001..006 + all 12 new languages audit verification
+    let df_dir = std::env::temp_dir().join("korus_e2e_df_and_80langs");
+    let proof_path = std::env::temp_dir().join("korus_e2e_df_proof.json");
+    let _ = fs::remove_dir_all(&df_dir);
+    let _ = fs::remove_file(&proof_path);
+    fs::create_dir_all(&df_dir).unwrap();
+
+    fs::write(
+        df_dir.join("flow.py"),
+        "raw = request.args\nval = raw\ncursor.execute(val)\nos.system(val)\nopen(val)\neval(val)\nrequests.get(val)\napi_key = os.getenv('KEY')\nprint(api_key)\n",
+    )
+    .unwrap();
+    fs::write(df_dir.join("sys.odin"), "p := transmute(^u8)x\nlibc.system(c)\n").unwrap();
+    fs::write(df_dir.join("stark.cairo"), "#[external(v0)]\npub fn withdraw() {}\nreplace_class_syscall(h)\n").unwrap();
+    fs::write(df_dir.join("auto.tcl"), "exec $user_cmd\neval $expr_str\n").unwrap();
+    fs::write(df_dir.join("proc.awk"), "{ system($1) }\n").unwrap();
+    fs::write(df_dir.join("v.hbs"), "{{{raw_bio}}}\n").unwrap();
+    fs::write(df_dir.join("p.ejs"), "<%- html_input %>\n").unwrap();
+    fs::write(df_dir.join("l.pug"), "p !{body}\n").unwrap();
+    fs::write(df_dir.join("c.twig"), "{{ comment|raw }}\n").unwrap();
+    fs::write(df_dir.join("m.ftl"), "${\"freemarker.template.utility.Execute\"?new()}\n").unwrap();
+    fs::write(df_dir.join("d.service"), "User=root\nExecStart=/bin/sh -c foo\nNoNewPrivileges=no\n").unwrap();
+    fs::write(df_dir.join("k.asm"), "int 0x80\n").unwrap();
+    fs::write(df_dir.join("s.wgsl"), "while (true) {}\n").unwrap();
+
+    let audit = Command::new(bin)
+        .args(["audit", df_dir.to_str().unwrap(), "--os", "all", "--proof", proof_path.to_str().unwrap(), "--strict"])
+        .output()
+        .unwrap();
+    assert!(!audit.status.success());
+    let proof = fs::read_to_string(&proof_path).unwrap();
+    for rule_id in [
+        "KOR-DF-001",
+        "KOR-DF-002",
+        "KOR-DF-003",
+        "KOR-DF-004",
+        "KOR-DF-005",
+        "KOR-DF-006",
+        "KOR-ODIN-001",
+        "KOR-CAIRO-001",
+        "KOR-TCL-001",
+        "KOR-AWK-001",
+        "KOR-HBS-001",
+        "KOR-EJS-001",
+        "KOR-PUG-001",
+        "KOR-TWIG-001",
+        "KOR-FTL-001",
+        "KOR-SYS-001",
+        "KOR-ASM-001",
+        "KOR-WGSL-001",
+    ] {
+        assert!(proof.contains(rule_id), "expected rule {rule_id} in proof JSON");
+    }
+
+    let _ = fs::remove_dir_all(&df_dir);
     let _ = fs::remove_file(&proof_path);
 }

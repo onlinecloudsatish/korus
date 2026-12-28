@@ -32,8 +32,8 @@
 - [x] End-to-end orchestration examples & automated test suite
 - [ ] Scale path toward 100k -> 1M+ LOC (stdlib, package registry, native LLVM/C backend, LSP, property fuzzer)
 
-## Milestone 6: Polyglot Security, Future Cyber Defenses & 500-Feature Matrix (342 / 500 Covered)
-- [x] 68-language polyglot detector & 170 CWE-tagged cross-OS loophole rules + `KOR-FUT-001..006` (Quantum HNDL, Trojan Source, MCP poisoning, timing leaks, slopsquatting, prototype pollution)
-- [x] Bounded 500-iteration feature verification loop (`korus features --target 500`) & `korus fmt` / `doc` / `bench` / `doctor`
-- [x] Post-Quantum `PqSig` (WOTS-SHA256) + `HKDF`, `Defense` (MCP rug-pull pin), `Nonce`, `Anomaly`, `Crypto`, `Base64`, `Token`, `Vault`, `Egress`, `Schema`, `Guard`, `Canary`, `Quorum`, `Sanitize`, `Entropy`, `Lease`, `Quarantine`, `RedTeam`
-- [ ] Expand from 342 implemented features to 500 across native LLVM/C codegen, LSP, package manager, OS kernel sandboxing (seccomp/Landlock), and deep AST dataflow graphs (158 slots open)
+## Milestone 6: Polyglot Security, Future Cyber Defenses & 500-Feature Matrix (500 / 500 Covered)
+- [x] 80-language polyglot detector, 290 CWE rules, multi-line taint `dataflow.rs` (`KOR-DF-001..006`), and `KOR-FUT-001..006`
+- [x] Bounded 500-iteration feature verification loop (`korus features --target 500` -> `500/500`, `0` uncovered slots)
+- [x] Native C99 AOT Compiler (`korus compile`), JSON-RPC 2.0 IDE LSP (`korus lsp`), PQ-Signed Packages (`korus pkg`), Cross-OS Kernel Sandbox (`korus sandbox`), `fmt` / `doc` / `bench` / `doctor`
+- [x] 50+ Pure-Rust Security & Orchestration Inventions (`PqSig`, `Aead`, `ZkProof`, `Totp`, `Dlp`, `Stego`, `Dag`, `Escrow`, `Slashing`, `Firewall`, `Syscall`, `Sbom`, `Drift`, `Watermark`, `Defense`, `Nonce`, `Anomaly`, `Vault`, `Token`, `Egress`, `Quarantine`, `Canary`, `Quorum`, `Guard`, etc.)

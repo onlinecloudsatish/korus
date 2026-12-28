@@ -767,6 +767,21 @@ impl Checker {
                         | "Defense"
                         | "Nonce"
                         | "Anomaly"
+                        | "Hex"
+                        | "Aead"
+                        | "ZkProof"
+                        | "Totp"
+                        | "Dlp"
+                        | "Stego"
+                        | "Dag"
+                        | "Escrow"
+                        | "Slashing"
+                        | "Firewall"
+                        | "Syscall"
+                        | "Sbom"
+                        | "Drift"
+                        | "Watermark"
+                        | "Sandbox"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1244,6 +1259,32 @@ impl Checker {
             ("Defense", "verify_tool") | ("Defense", "scan_indirect_injection") => Type::Bool,
             ("Nonce", "consume") => Type::Bool,
             ("Anomaly", "check_spike") => Type::Bool,
+            ("Quorum", "bft_threshold") => Type::Int,
+            ("Hex", "encode") | ("Hex", "decode") => Type::Str,
+            ("Aead", "encrypt") | ("Aead", "decrypt") => Type::Str,
+            ("ZkProof", "commit") => Type::Str,
+            ("ZkProof", "verify") => Type::Bool,
+            ("Totp", "generate") => Type::Str,
+            ("Totp", "verify") => Type::Bool,
+            ("Dlp", "has_sensitive") => Type::Bool,
+            ("Dlp", "mask") => Type::Str,
+            ("Stego", "has_hidden") => Type::Bool,
+            ("Stego", "strip") => Type::Str,
+            ("Dag", "add_edge") => Type::Bool,
+            ("Dag", "topo_order") => Type::List(Box::new(Type::Str)),
+            ("Escrow", "lock") | ("Escrow", "release") => Type::Bool,
+            ("Slashing", "stake") | ("Slashing", "slash") | ("Slashing", "balance") => Type::Int,
+            ("Firewall", "inspect_http") => Type::Str,
+            ("Syscall", "permit") => Type::Unit,
+            ("Syscall", "check") => Type::Bool,
+            ("Sbom", "scan") => {
+                self.require_capability("Fs", span);
+                Type::Str
+            }
+            ("Drift", "similarity_pct") => Type::Int,
+            ("Watermark", "embed") => Type::Str,
+            ("Watermark", "verify") => Type::Bool,
+            ("Sandbox", "classify") => Type::Str,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

@@ -242,6 +242,10 @@ pub struct SharedEngine {
     pub allowed_hosts: Mutex<std::collections::HashSet<String>>,
     pub tool_pins: Mutex<HashMap<String, String>>,
     pub used_nonces: Mutex<std::collections::HashSet<String>>,
+    pub dag_edges: Mutex<HashMap<String, Vec<(String, String)>>>,
+    pub escrow_locks: Mutex<HashMap<String, (i64, String, bool)>>,
+    pub stakes: Mutex<HashMap<String, i64>>,
+    pub syscall_policies: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -272,6 +276,10 @@ impl SharedEngine {
             allowed_hosts: Mutex::new(std::collections::HashSet::new()),
             tool_pins: Mutex::new(HashMap::new()),
             used_nonces: Mutex::new(std::collections::HashSet::new()),
+            dag_edges: Mutex::new(HashMap::new()),
+            escrow_locks: Mutex::new(HashMap::new()),
+            stakes: Mutex::new(HashMap::new()),
+            syscall_policies: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -2679,6 +2687,407 @@ impl Vm {
                     self.engine.record("anomaly_spike", &actor, format!("val={val} > max={max_baseline}"));
                 }
                 Ok(Value::Bool(is_spike))
+            }
+            ("Quorum", "bft_threshold") => {
+                let n = match args.first() {
+                    Some(Value::Int(x)) => (*x).max(1),
+                    _ => 1,
+                };
+                Ok(Value::Int((2 * n) / 3 + 1))
+            }
+            ("Hex", "encode") => {
+                let s = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::hex_encode(s.as_bytes())))
+            }
+            ("Hex", "decode") => {
+                let h = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let bytes = korus_security::crypto::hex_decode(&h).map_err(|e| RuntimeError {
+                    message: format!("Hex.decode failed: {e}"),
+                    line,
+                })?;
+                Ok(Value::Str(String::from_utf8_lossy(&bytes).to_string()))
+            }
+            ("Aead", "encrypt") => {
+                let key = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let nonce = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let pt = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::aead_encrypt_hex(
+                    key.as_bytes(),
+                    nonce.as_bytes(),
+                    pt.as_bytes(),
+                )))
+            }
+            ("Aead", "decrypt") => {
+                let key = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let nonce = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ct = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let pt = korus_security::crypto::aead_decrypt_hex(
+                    key.as_bytes(),
+                    nonce.as_bytes(),
+                    &ct,
+                )
+                .map_err(|e| RuntimeError {
+                    message: format!("Aead.decrypt failed: {e}"),
+                    line,
+                })?;
+                Ok(Value::Str(String::from_utf8_lossy(&pt).to_string()))
+            }
+            ("ZkProof", "commit") => {
+                let val = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let nonce = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::sha256_hex(
+                    format!("zkcommit:{nonce}:{val}").as_bytes(),
+                )))
+            }
+            ("ZkProof", "verify") => {
+                let commit = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let val = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let nonce = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let expected = korus_security::crypto::sha256_hex(
+                    format!("zkcommit:{nonce}:{val}").as_bytes(),
+                );
+                Ok(Value::Bool(korus_security::crypto::constant_time_eq(
+                    commit.as_bytes(),
+                    expected.as_bytes(),
+                )))
+            }
+            ("Totp", "generate") => {
+                let key = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let step = match args.get(1) {
+                    Some(Value::Int(n)) => (*n).max(0) as u64,
+                    _ => 0,
+                };
+                Ok(Value::Str(korus_security::crypto::totp_generate_step(
+                    key.as_bytes(),
+                    step,
+                )))
+            }
+            ("Totp", "verify") => {
+                let key = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let step = match args.get(1) {
+                    Some(Value::Int(n)) => (*n).max(0) as u64,
+                    _ => 0,
+                };
+                let code = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let expected = korus_security::crypto::totp_generate_step(key.as_bytes(), step);
+                Ok(Value::Bool(korus_security::crypto::constant_time_eq(
+                    expected.as_bytes(),
+                    code.as_bytes(),
+                )))
+            }
+            ("Dlp", "has_sensitive") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let has_ssn = text
+                    .split(|c: char| !c.is_ascii_digit() && c != '-')
+                    .any(|tok| {
+                        let b = tok.as_bytes();
+                        b.len() == 11
+                            && b[3] == b'-'
+                            && b[6] == b'-'
+                            && b.iter().enumerate().all(|(i, c)| i == 3 || i == 6 || c.is_ascii_digit())
+                    });
+                let has_cc = text
+                    .split(|c: char| !c.is_ascii_digit() && c != '-' && c != ' ')
+                    .any(|tok| {
+                        let dcount = tok.chars().filter(|c| c.is_ascii_digit()).count();
+                        (13..=19).contains(&dcount) && korus_security::crypto::luhn_valid(tok)
+                    });
+                Ok(Value::Bool(has_ssn || has_cc))
+            }
+            ("Dlp", "mask") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mut words = Vec::new();
+                for tok in text.split_whitespace() {
+                    let b = tok.as_bytes();
+                    let is_ssn = b.len() == 11
+                        && b[3] == b'-'
+                        && b[6] == b'-'
+                        && b.iter().enumerate().all(|(i, c)| i == 3 || i == 6 || c.is_ascii_digit());
+                    let dcount = tok.chars().filter(|c| c.is_ascii_digit()).count();
+                    let is_cc = (13..=19).contains(&dcount) && korus_security::crypto::luhn_valid(tok);
+                    if is_ssn || is_cc {
+                        words.push("[DLP_REDACTED]".to_string());
+                    } else {
+                        words.push(tok.to_string());
+                    }
+                }
+                Ok(Value::Str(words.join(" ")))
+            }
+            ("Stego", "has_hidden") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let hidden = korus_security::has_trojan_unicode(&text)
+                    || text.lines().any(|l| l.ends_with('\t') || l.ends_with("  "));
+                Ok(Value::Bool(hidden))
+            }
+            ("Stego", "strip") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let cleaned: Vec<String> = text
+                    .lines()
+                    .map(|l| {
+                        l.trim_end()
+                            .chars()
+                            .filter(|c| {
+                                !matches!(
+                                    *c as u32,
+                                    0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0x2028 | 0x2029
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Ok(Value::Str(cleaned.join("\n")))
+            }
+            ("Dag", "add_edge") => {
+                let graph = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let from = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let to = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                if from == to {
+                    return Ok(Value::Bool(false));
+                }
+                self.engine
+                    .dag_edges
+                    .lock()
+                    .unwrap()
+                    .entry(graph)
+                    .or_default()
+                    .push((from, to));
+                Ok(Value::Bool(true))
+            }
+            ("Dag", "topo_order") => {
+                let graph = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let edges = self
+                    .engine
+                    .dag_edges
+                    .lock()
+                    .unwrap()
+                    .get(&graph)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut nodes: Vec<String> = Vec::new();
+                for (u, v) in &edges {
+                    if !nodes.contains(u) {
+                        nodes.push(u.clone());
+                    }
+                    if !nodes.contains(v) {
+                        nodes.push(v.clone());
+                    }
+                }
+                let mut indeg: HashMap<String, usize> = nodes.iter().map(|n| (n.clone(), 0)).collect();
+                for (_, v) in &edges {
+                    *indeg.entry(v.clone()).or_insert(0) += 1;
+                }
+                let mut queue: Vec<String> = nodes
+                    .iter()
+                    .filter(|n| indeg.get(*n).copied().unwrap_or(0) == 0)
+                    .cloned()
+                    .collect();
+                let mut ordered = Vec::new();
+                while !queue.is_empty() {
+                    let u = queue.remove(0);
+                    ordered.push(Value::Str(u.clone()));
+                    for (a, b) in &edges {
+                        if a == &u {
+                            if let Some(d) = indeg.get_mut(b) {
+                                *d = d.saturating_sub(1);
+                                if *d == 0 {
+                                    queue.push(b.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if ordered.len() != nodes.len() {
+                    return Err(RuntimeError {
+                        message: format!("Dag `{graph}` contains a dependency cycle"),
+                        line,
+                    });
+                }
+                Ok(Value::List(ordered))
+            }
+            ("Escrow", "lock") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let amount = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let expected_hash = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .escrow_locks
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), (amount, expected_hash, false));
+                self.engine.record("escrow_lock", &id, format!("amount={amount}"));
+                Ok(Value::Bool(true))
+            }
+            ("Escrow", "release") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let preimage = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let pre_hash = korus_security::crypto::sha256_hex(preimage.as_bytes());
+                let mut map = self.engine.escrow_locks.lock().unwrap();
+                let ok = if let Some((_, expected_hash, released)) = map.get_mut(&id) {
+                    if !*released
+                        && korus_security::crypto::constant_time_eq(
+                            pre_hash.as_bytes(),
+                            expected_hash.as_bytes(),
+                        )
+                    {
+                        *released = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                drop(map);
+                if ok {
+                    self.engine.record("escrow_release", &id, "htlc_verified");
+                }
+                Ok(Value::Bool(ok))
+            }
+            ("Slashing", "stake") => {
+                let agent = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let amt = match args.get(1) {
+                    Some(Value::Int(n)) => (*n).max(0),
+                    _ => 0,
+                };
+                let mut map = self.engine.stakes.lock().unwrap();
+                let bal = map.entry(agent).or_insert(0);
+                *bal += amt;
+                Ok(Value::Int(*bal))
+            }
+            ("Slashing", "slash") => {
+                let agent = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let penalty = match args.get(1) {
+                    Some(Value::Int(n)) => (*n).max(0),
+                    _ => 0,
+                };
+                let reason = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.stakes.lock().unwrap();
+                let bal = map.entry(agent.clone()).or_insert(0);
+                *bal = (*bal - penalty).max(0);
+                let out = *bal;
+                drop(map);
+                self.engine.record("agent_slash", &agent, format!("penalty={penalty},reason={reason}"));
+                Ok(Value::Int(out))
+            }
+            ("Slashing", "balance") => {
+                let agent = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Int(*self.engine.stakes.lock().unwrap().get(&agent).unwrap_or(&0)))
+            }
+            ("Firewall", "inspect_http") => {
+                let method = args.first().map(|v| v.to_string()).unwrap_or_default().to_ascii_uppercase();
+                let url = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let body = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let body_l = body.to_ascii_lowercase();
+                if validate_https_url(&url, line).is_err() {
+                    Ok(Value::Str("BLOCK:SSRF_OR_PLAINTEXT".into()))
+                } else if body_l.contains("union select") || body_l.contains("' or '1'='1") {
+                    Ok(Value::Str("BLOCK:SQLI".into()))
+                } else if body_l.contains("<script") || korus_security::has_trojan_unicode(&body) {
+                    Ok(Value::Str("BLOCK:XSS_OR_TROJAN".into()))
+                } else if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
+                    Ok(Value::Str("BLOCK:METHOD".into()))
+                } else {
+                    Ok(Value::Str("ALLOW".into()))
+                }
+            }
+            ("Syscall", "permit") => {
+                let profile = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let call = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .syscall_policies
+                    .lock()
+                    .unwrap()
+                    .entry(profile)
+                    .or_default()
+                    .insert(call);
+                Ok(Value::Unit)
+            }
+            ("Syscall", "check") => {
+                let profile = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let call = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ok = self
+                    .engine
+                    .syscall_policies
+                    .lock()
+                    .unwrap()
+                    .get(&profile)
+                    .map(|set| set.contains(&call))
+                    .unwrap_or(false);
+                Ok(Value::Bool(ok))
+            }
+            ("Sbom", "scan") => {
+                let dir_arg = args.first().map(|v| v.to_string()).unwrap_or_else(|| ".".into());
+                let p = Path::new(&dir_arg);
+                if !p.exists() {
+                    return Err(RuntimeError {
+                        message: format!("Sbom.scan path `{dir_arg}` does not exist"),
+                        line,
+                    });
+                }
+                let report = korus_security::audit_path(
+                    p,
+                    &[
+                        korus_security::TargetOs::Linux,
+                        korus_security::TargetOs::MacOS,
+                        korus_security::TargetOs::Windows,
+                    ],
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(format!(
+                    "files={} findings={}",
+                    report.files_scanned,
+                    report.findings.len()
+                )))
+            }
+            ("Drift", "similarity_pct") => {
+                let a = args.first().map(|v| v.to_string()).unwrap_or_default().to_ascii_lowercase();
+                let b = args.get(1).map(|v| v.to_string()).unwrap_or_default().to_ascii_lowercase();
+                let set_a: std::collections::HashSet<&str> = a.split_whitespace().collect();
+                let set_b: std::collections::HashSet<&str> = b.split_whitespace().collect();
+                if set_a.is_empty() && set_b.is_empty() {
+                    return Ok(Value::Int(100));
+                }
+                let inter = set_a.intersection(&set_b).count();
+                let union = set_a.union(&set_b).count().max(1);
+                Ok(Value::Int(((inter * 100) / union) as i64))
+            }
+            ("Watermark", "embed") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let agent = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let sig = &korus_security::crypto::hmac_sha256_hex(
+                    key.as_bytes(),
+                    format!("{agent}:{text}").as_bytes(),
+                )[..16];
+                Ok(Value::Str(format!("{text} [kor-wm:{agent}:{sig}]")))
+            }
+            ("Watermark", "verify") => {
+                let tagged = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let agent = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let marker = format!(" [kor-wm:{agent}:");
+                if let Some((text, rest)) = tagged.split_once(&marker) {
+                    if let Some(sig) = rest.strip_suffix(']') {
+                        let expected = &korus_security::crypto::hmac_sha256_hex(
+                            key.as_bytes(),
+                            format!("{agent}:{text}").as_bytes(),
+                        )[..16];
+                        return Ok(Value::Bool(korus_security::crypto::constant_time_eq(
+                            expected.as_bytes(),
+                            sig.as_bytes(),
+                        )));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            ("Sandbox", "classify") => {
+                let path = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let info = korus_security::languages::detect_language(Path::new(&path))
+                    .map(|l| format!("{}:{}", l.id, l.ecosystem))
+                    .unwrap_or_else(|| "unknown:unclassified".into());
+                Ok(Value::Str(info))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

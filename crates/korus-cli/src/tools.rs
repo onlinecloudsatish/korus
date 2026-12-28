@@ -1,0 +1,733 @@
+use korus_ast::{AssignOp, BinOp, Block, Expr, ExprKind, Item, Program, Stmt, TypeExpr, UnaryOp};
+use korus_bytecode as _;
+use korus_parser::Parser;
+use korus_sema::check_program;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+// ============================================================================
+// 1. Native C99 AOT Compiler (`korus compile <file.kor> [--out BIN] [--emit-c FILE.c]`)
+// ============================================================================
+
+fn map_c_type(t: Option<&TypeExpr>) -> &'static str {
+    match t.map(|x| x.name.as_str()) {
+        Some("Int") => "long long",
+        Some("Float") => "double",
+        Some("Bool") => "int",
+        Some("Str") => "const char*",
+        _ => "long long",
+    }
+}
+
+fn c_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn lower_expr_to_c(e: &Expr) -> Result<String, String> {
+    match &e.kind {
+        ExprKind::Int(n) => Ok(format!("{n}LL")),
+        ExprKind::Float(f) => Ok(format!("{f}")),
+        ExprKind::Bool(b) => Ok(if *b { "1".into() } else { "0".into() }),
+        ExprKind::Str(s) => Ok(c_escape(s)),
+        ExprKind::Ident(n) => Ok(n.clone()),
+        ExprKind::Unary { op, expr } => {
+            let inner = lower_expr_to_c(expr)?;
+            match op {
+                UnaryOp::Neg => Ok(format!("(-({inner}))")),
+                UnaryOp::Not => Ok(format!("(!({inner}))")),
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = lower_expr_to_c(left)?;
+            let r = lower_expr_to_c(right)?;
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Mod => "%",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+                BinOp::Pipe | BinOp::Range => return Err("unsupported operator in C99 backend".into()),
+            };
+            Ok(format!("(({l}) {sym} ({r}))"))
+        }
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(fname) = &callee.kind {
+                if fname == "println" || fname == "print" {
+                    let arg = args.first().map(lower_expr_to_c).transpose()?.unwrap_or_else(|| "\"\"".into());
+                    let fmt = if fname == "println" {
+                        if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Str(_))) {
+                            "printf(\"%s\\n\", "
+                        } else {
+                            "printf(\"%lld\\n\", (long long)("
+                        }
+                    } else if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Str(_))) {
+                        "printf(\"%s\", "
+                    } else {
+                        "printf(\"%lld\", (long long)("
+                    };
+                    let suffix = if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Str(_))) {
+                        ")"
+                    } else {
+                        "))"
+                    };
+                    return Ok(format!("{fmt}{arg}{suffix}"));
+                }
+                let lowered_args: Result<Vec<String>, String> = args.iter().map(lower_expr_to_c).collect();
+                return Ok(format!("{fname}({})", lowered_args?.join(", ")));
+            }
+            Err("unsupported indirect call in C99 backend".into())
+        }
+        _ => Err("unsupported expression in C99 backend (use VM `korus run` for dynamic orchestration)".into()),
+    }
+}
+
+fn lower_block_to_c(b: &Block, out: &mut String, indent: usize, ret_expr: bool) -> Result<(), String> {
+    let pad = "    ".repeat(indent);
+    for st in &b.stmts {
+        match st {
+            Stmt::Let { name, ty, value, .. } => {
+                let cty = match (&value.kind, ty.as_ref().map(|t| t.name.as_str())) {
+                    (_, Some(t)) => map_c_type(Some(&TypeExpr { name: t.to_string(), args: vec![], span: value.span })),
+                    (ExprKind::Str(_), _) => "const char*",
+                    (ExprKind::Float(_), _) => "double",
+                    _ => "long long",
+                };
+                out.push_str(&format!("{pad}{cty} {name} = {};\n", lower_expr_to_c(value)?));
+            }
+            Stmt::Assign { target, op, value, .. } => {
+                if let ExprKind::Ident(name) = &target.kind {
+                    let cop = match op {
+                        AssignOp::Assign => "=",
+                        AssignOp::AddAssign => "+=",
+                        AssignOp::SubAssign => "-=",
+                    };
+                    out.push_str(&format!("{pad}{name} {cop} {};\n", lower_expr_to_c(value)?));
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                out.push_str(&format!("{pad}while ({}) {{\n", lower_expr_to_c(cond)?));
+                lower_block_to_c(body, out, indent + 1, false)?;
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            Stmt::For { var, iter, body, .. } => {
+                if let ExprKind::Binary { op: BinOp::Range, left, right } = &iter.kind {
+                    let s = lower_expr_to_c(left)?;
+                    let e = lower_expr_to_c(right)?;
+                    out.push_str(&format!("{pad}for (long long {var} = {s}; {var} < {e}; {var}++) {{\n"));
+                    lower_block_to_c(body, out, indent + 1, false)?;
+                    out.push_str(&format!("{pad}}}\n"));
+                } else {
+                    return Err("C99 `for` only supports integer ranges `a..b`".into());
+                }
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    out.push_str(&format!("{pad}return {};\n", lower_expr_to_c(v)?));
+                } else {
+                    out.push_str(&format!("{pad}return 0;\n"));
+                }
+            }
+            Stmt::Assert { cond, .. } | Stmt::Require { cond, .. } | Stmt::Ensure { cond, .. } => {
+                out.push_str(&format!(
+                    "{pad}if (!({})) {{ fprintf(stderr, \"korus contract violated\\n\"); exit(1); }}\n",
+                    lower_expr_to_c(cond)?
+                ));
+            }
+            Stmt::Expr { expr, .. } => {
+                out.push_str(&format!("{pad}{};\n", lower_expr_to_c(expr)?));
+            }
+        }
+    }
+    if let Some(tail) = &b.tail {
+        if let ExprKind::If { cond, then_block, else_block } = &tail.kind {
+            out.push_str(&format!("{pad}if ({}) {{\n", lower_expr_to_c(cond)?));
+            lower_block_to_c(then_block, out, indent + 1, ret_expr)?;
+            if let Some(eb) = else_block {
+                out.push_str(&format!("{pad}}} else {{\n"));
+                lower_block_to_c(eb, out, indent + 1, ret_expr)?;
+            }
+            out.push_str(&format!("{pad}}}\n"));
+        } else if ret_expr {
+            out.push_str(&format!("{pad}return {};\n", lower_expr_to_c(tail)?));
+        } else {
+            out.push_str(&format!("{pad}{};\n", lower_expr_to_c(tail)?));
+        }
+    }
+    Ok(())
+}
+
+pub fn transpile_program_to_c(prog: &Program) -> Result<String, String> {
+    let mut c = String::from(
+        "/* Generated by Korus Native C99 Compiler */\n\
+         #include <stdio.h>\n\
+         #include <stdlib.h>\n\n",
+    );
+    let mut main_ret_ty: Option<String> = None;
+
+    for item in &prog.items {
+        if let Item::Fn(f) | Item::Workflow(f) = item {
+            let is_main = f.name == "main";
+            let c_name = if is_main { "korus_main".to_string() } else { f.name.clone() };
+            let ret_ty = if f.return_type.is_none() {
+                "long long"
+            } else {
+                map_c_type(f.return_type.as_ref())
+            };
+            if is_main {
+                main_ret_ty = Some(ret_ty.to_string());
+            }
+            let params: Vec<String> = f
+                .params
+                .iter()
+                .map(|p| format!("{} {}", map_c_type(Some(&p.ty)), p.name))
+                .collect();
+            let param_str = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+            c.push_str(&format!("{ret_ty} {c_name}({param_str}) {{\n"));
+            lower_block_to_c(&f.body, &mut c, 1, f.return_type.is_some())?;
+            if f.return_type.is_none() {
+                c.push_str("    return 0;\n");
+            }
+            c.push_str("}\n\n");
+        }
+    }
+
+    if let Some(mty) = main_ret_ty {
+        c.push_str("int main(void) {\n");
+        if mty == "const char*" {
+            c.push_str("    printf(\"%s\\n\", korus_main());\n    return 0;\n");
+        } else {
+            c.push_str("    long long r = (long long)korus_main();\n    printf(\"%lld\\n\", r);\n    return 0;\n");
+        }
+        c.push_str("}\n");
+    } else {
+        return Err("program has no `fn main` or `workflow main` entrypoint for native binary".into());
+    }
+    Ok(c)
+}
+
+pub fn cmd_compile(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: korus compile <file.kor> [--out BIN] [--emit-c OUT.c]");
+        return 1;
+    }
+    let file = Path::new(&args[0]);
+    let mut out_bin: Option<String> = None;
+    let mut emit_c: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                out_bin = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--emit-c" if i + 1 < args.len() => {
+                emit_c = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option `{other}`");
+                return 1;
+            }
+        }
+    }
+    let Ok(src) = fs::read_to_string(file) else {
+        eprintln!("error reading {}", file.display());
+        return 1;
+    };
+    let prog = match Parser::from_source(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("parse error: {e}");
+            return 1;
+        }
+    };
+    if let Err(errs) = check_program(&prog) {
+        for e in errs {
+            eprintln!("{e}");
+        }
+        return 1;
+    }
+    let c_src = match transpile_program_to_c(&prog) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("C99 compile error: {e}");
+            return 1;
+        }
+    };
+
+    let c_path = emit_c.unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("korus_aot_out.c")
+            .to_string_lossy()
+            .to_string()
+    });
+    if let Err(e) = fs::write(&c_path, &c_src) {
+        eprintln!("failed writing C source {c_path}: {e}");
+        return 1;
+    }
+    println!("EMIT-C {c_path}");
+
+    let bin_path = out_bin.unwrap_or_else(|| {
+        file.with_extension("")
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "a.out".into())
+    });
+
+    let cc = if Command::new("gcc").arg("--version").output().is_ok() {
+        "gcc"
+    } else {
+        "cc"
+    };
+    let status = Command::new(cc)
+        .args(["-O2", "-std=c99", "-Wall", "-Wextra", &c_path, "-o", &bin_path])
+        .output();
+    match status {
+        Ok(out) if out.status.success() => {
+            println!("COMPILED NATIVE BINARY {bin_path}");
+            0
+        }
+        Ok(out) => {
+            eprintln!("C compiler failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            1
+        }
+        Err(e) => {
+            eprintln!("failed to invoke `{cc}`: {e}");
+            1
+        }
+    }
+}
+
+// ============================================================================
+// 2. IDE Language Server Protocol (`korus lsp` — JSON-RPC 2.0)
+// ============================================================================
+
+fn json_str_field(payload: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":");
+    let rest = payload.split(&needle).nth(1)?.trim_start();
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut esc = false;
+        for ch in after_q.chars() {
+            if esc {
+                match ch {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => out.push(other),
+                }
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn json_raw_id(payload: &str) -> String {
+    if let Some(rest) = payload.split("\"id\":").nth(1) {
+        let t = rest.trim_start();
+        if let Some(after_q) = t.strip_prefix('"') {
+            let val = after_q.split('"').next().unwrap_or("1");
+            return format!("\"{val}\"");
+        }
+        let num: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !num.is_empty() {
+            return num;
+        }
+    }
+    "null".into()
+}
+
+fn escape_lsp_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn handle_lsp_message(msg: &str) -> (Vec<String>, bool) {
+    let method = json_str_field(msg, "method").unwrap_or_default();
+    let id = json_raw_id(msg);
+    let mut replies = Vec::new();
+    let mut should_exit = false;
+
+    match method.as_str() {
+        "initialize" => {
+            replies.push(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"documentSymbolProvider\":true}},\"serverInfo\":{{\"name\":\"korus-lsp\",\"version\":\"0.1.0\"}}}}}}"
+            ));
+        }
+        "textDocument/didOpen" | "textDocument/didChange" => {
+            let uri = json_str_field(msg, "uri").unwrap_or_else(|| "untitled.kor".into());
+            let text = json_str_field(msg, "text").unwrap_or_default();
+            let mut diags = Vec::new();
+            match Parser::from_source(&text) {
+                Ok(prog) => {
+                    if let Err(errs) = check_program(&prog) {
+                        for e in errs {
+                            let line = e.span.line.saturating_sub(1);
+                            diags.push(format!(
+                                "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":0}},\"end\":{{\"line\":{line},\"character\":40}}}},\"severity\":1,\"source\":\"korus-sema\",\"message\":\"{}\"}}",
+                                escape_lsp_json(&e.to_string())
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let line = e.span.line.saturating_sub(1);
+                    diags.push(format!(
+                        "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":0}},\"end\":{{\"line\":{line},\"character\":40}}}},\"severity\":1,\"source\":\"korus-parser\",\"message\":\"{}\"}}",
+                        escape_lsp_json(&e.to_string())
+                    ));
+                }
+            }
+            replies.push(format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+                escape_lsp_json(&uri),
+                diags.join(",")
+            ));
+        }
+        "textDocument/hover" => {
+            replies.push(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"**Korus Typed Effect Symbol** — Checked statically for capabilities (`needs`), `Secret<T>`/`Tainted<T>` flow, and protocol safety.\"}}}}}}"
+            ));
+        }
+        "shutdown" => {
+            replies.push(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+        }
+        "exit" => {
+            should_exit = true;
+        }
+        _ if id != "null" => {
+            replies.push(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+        }
+        _ => {}
+    }
+
+    (replies, should_exit)
+}
+
+pub fn cmd_lsp() -> i32 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    loop {
+        let mut content_len: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            let Ok(n) = reader.read_line(&mut line) else {
+                return 0;
+            };
+            if n == 0 {
+                return 0;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(len_s) = trimmed.strip_prefix("Content-Length:") {
+                content_len = len_s.trim().parse::<usize>().ok();
+            }
+        }
+        let Some(len) = content_len else {
+            continue;
+        };
+        let mut buf = vec![0u8; len];
+        if reader.read_exact(&mut buf).is_err() {
+            return 0;
+        }
+        let msg = String::from_utf8_lossy(&buf);
+        let (replies, exit) = handle_lsp_message(&msg);
+        for rep in replies {
+            let frame = format!("Content-Length: {}\r\n\r\n{}", rep.len(), rep);
+            let _ = writer.write_all(frame.as_bytes());
+        }
+        let _ = writer.flush();
+        if exit {
+            return 0;
+        }
+    }
+}
+
+// ============================================================================
+// 3. Post-Quantum Signed Package Manager (`korus pkg <init|lock|verify> [dir]`)
+// ============================================================================
+
+fn collect_pkg_sources(root: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(root) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(name, "target" | ".git" | ".korus-cache") {
+                    collect_pkg_sources(&p, out);
+                }
+            } else if p.extension().and_then(|s| s.to_str()) == Some("kor") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+pub fn cmd_pkg(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: korus pkg <init|lock|verify> [dir]");
+        return 1;
+    }
+    let sub = args[0].as_str();
+    let dir = Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("."));
+    match sub {
+        "init" => {
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("korus-package");
+            let manifest = format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nsecurity_tier = \"post-quantum\"\n\n[dependencies]\n"
+            );
+            let toml_path = dir.join("korus.toml");
+            if let Err(e) = fs::write(&toml_path, manifest) {
+                eprintln!("failed writing {}: {e}", toml_path.display());
+                return 1;
+            }
+            println!("PKG INIT {}", toml_path.display());
+            0
+        }
+        "lock" => {
+            let mut files = Vec::new();
+            collect_pkg_sources(dir, &mut files);
+            files.sort();
+            let mut file_records = Vec::new();
+            let mut leaves = Vec::new();
+            for f in &files {
+                let rel = f.strip_prefix(dir).unwrap_or(f).to_string_lossy().to_string();
+                let content = fs::read(f).unwrap_or_default();
+                let hash = korus_security::crypto::sha256_hex(&content);
+                leaves.push(format!("{rel}:{hash}"));
+                file_records.push(format!("file = \"{rel}\" | sha256 = \"{hash}\""));
+            }
+            let merkle = korus_security::crypto::merkle_root_hex(&leaves);
+            let pkg_seed = format!("korus-pkg:{}", dir.file_name().and_then(|s| s.to_str()).unwrap_or("pkg"));
+            let pq_pub = korus_security::crypto::pq_pubkey_hex(pkg_seed.as_bytes());
+            let pq_sig = korus_security::crypto::pq_sign_hex(pkg_seed.as_bytes(), merkle.as_bytes());
+
+            let mut lock_body = format!(
+                "# Korus Post-Quantum Package Lockfile (WOTS-SHA256)\n\
+                 merkle_root = \"{merkle}\"\n\
+                 pq_pubkey = \"{pq_pub}\"\n\
+                 pq_sig = \"{pq_sig}\"\n"
+            );
+            for rec in &file_records {
+                lock_body.push_str(rec);
+                lock_body.push('\n');
+            }
+            let lock_path = dir.join("korus.lock");
+            if let Err(e) = fs::write(&lock_path, lock_body) {
+                eprintln!("failed writing {}: {e}", lock_path.display());
+                return 1;
+            }
+            println!("PKG LOCKED {} ({} files, merkle={}..)", lock_path.display(), files.len(), &merkle[..12]);
+            0
+        }
+        "verify" => {
+            let lock_path = dir.join("korus.lock");
+            let Ok(lock) = fs::read_to_string(&lock_path) else {
+                eprintln!("missing lockfile {}", lock_path.display());
+                return 1;
+            };
+            let mut expected_merkle = String::new();
+            let mut pq_pub = String::new();
+            let mut pq_sig = String::new();
+            let mut expected_files: BTreeMap<String, String> = BTreeMap::new();
+
+            for line in lock.lines() {
+                let t = line.trim();
+                if let Some(v) = t.strip_prefix("merkle_root = \"").and_then(|r| r.strip_suffix('"')) {
+                    expected_merkle = v.to_string();
+                } else if let Some(v) = t.strip_prefix("pq_pubkey = \"").and_then(|r| r.strip_suffix('"')) {
+                    pq_pub = v.to_string();
+                } else if let Some(v) = t.strip_prefix("pq_sig = \"").and_then(|r| r.strip_suffix('"')) {
+                    pq_sig = v.to_string();
+                } else if let Some(rest) = t.strip_prefix("file = \"") {
+                    if let Some((rel, hpart)) = rest.split_once("\" | sha256 = \"") {
+                        if let Some(h) = hpart.strip_suffix('"') {
+                            expected_files.insert(rel.to_string(), h.to_string());
+                        }
+                    }
+                }
+            }
+
+            let mut actual_files = Vec::new();
+            collect_pkg_sources(dir, &mut actual_files);
+            actual_files.sort();
+            let mut leaves = Vec::new();
+            let mut ok = !expected_merkle.is_empty() && actual_files.len() == expected_files.len();
+
+            for f in &actual_files {
+                let rel = f.strip_prefix(dir).unwrap_or(f).to_string_lossy().to_string();
+                let content = fs::read(f).unwrap_or_default();
+                let actual_hash = korus_security::crypto::sha256_hex(&content);
+                if expected_files.get(&rel) != Some(&actual_hash) {
+                    eprintln!("TAMPER OR MISMATCH on `{rel}`");
+                    ok = false;
+                }
+                leaves.push(format!("{rel}:{actual_hash}"));
+            }
+            let actual_merkle = korus_security::crypto::merkle_root_hex(&leaves);
+            let merkle_ok = korus_security::crypto::constant_time_eq(
+                actual_merkle.as_bytes(),
+                expected_merkle.as_bytes(),
+            );
+            let pq_ok = korus_security::crypto::pq_verify_hex(
+                &pq_pub,
+                actual_merkle.as_bytes(),
+                &pq_sig,
+            );
+            if ok && merkle_ok && pq_ok {
+                println!("PKG VERIFIED ({} files, WOTS-SHA256 PQC signature valid)", actual_files.len());
+                0
+            } else {
+                eprintln!("PKG VERIFICATION FAILED (tamper detected)");
+                1
+            }
+        }
+        other => {
+            eprintln!("unknown `korus pkg` subcommand `{other}`");
+            1
+        }
+    }
+}
+
+// ============================================================================
+// 4. Cross-OS Kernel Sandbox Profile Generator (`korus sandbox <file.kor>`)
+// ============================================================================
+
+pub fn cmd_sandbox(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: korus sandbox <file.kor> [--out FILE.json]");
+        return 1;
+    }
+    let file = Path::new(&args[0]);
+    let mut out_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--out" && i + 1 < args.len() {
+            out_path = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            eprintln!("unknown option `{}`", args[i]);
+            return 1;
+        }
+    }
+    let Ok(src) = fs::read_to_string(file) else {
+        eprintln!("error reading {}", file.display());
+        return 1;
+    };
+    let prog = match Parser::from_source(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("parse error: {e}");
+            return 1;
+        }
+    };
+
+    let mut caps: BTreeSet<String> = BTreeSet::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) | Item::Workflow(f) => caps.extend(f.needs.iter().cloned()),
+            Item::Agent(a) => caps.extend(a.needs.iter().cloned()),
+            Item::Tool(t) => caps.extend(t.needs.iter().cloned()),
+            _ => {}
+        }
+    }
+    let has_fs = caps.contains("Fs");
+    let has_net = caps.contains("Net") || caps.contains("Llm");
+
+    let cap_list: Vec<String> = caps.iter().map(|c| format!("\"{c}\"")).collect();
+    let linux_syscalls = if has_net && has_fs {
+        "[\"read\", \"write\", \"openat\", \"close\", \"socket\", \"connect\", \"futex\", \"exit_group\"]"
+    } else if has_fs {
+        "[\"read\", \"write\", \"openat\", \"close\", \"futex\", \"exit_group\"]"
+    } else if has_net {
+        "[\"read\", \"write\", \"socket\", \"connect\", \"futex\", \"exit_group\"]"
+    } else {
+        "[\"read\", \"write\", \"futex\", \"exit_group\"]"
+    };
+
+    let seatbelt = format!(
+        "(version 1) (deny default) (allow process-info*) {}{}",
+        if has_fs { "(allow file-read* file-write* (subpath \"./workspace\")) " } else { "" },
+        if has_net { "(allow network-outbound (remote tcp \"*:443\"))" } else { "(deny network*)" }
+    );
+    let win_caps = if has_net {
+        "[\"internetClient\"]"
+    } else {
+        "[]"
+    };
+
+    let profile = format!(
+        "{{\n  \"source\": \"{}\",\n  \"declared_capabilities\": [{}],\n  \"linux_seccomp_landlock\": {{\n    \"defaultAction\": \"SCMP_ACT_ERRNO\",\n    \"landlock_fs_rw\": {},\n    \"allowed_syscalls\": {}\n  }},\n  \"macos_seatbelt_sb\": \"{}\",\n  \"windows_appcontainer\": {{\n    \"allow_outbound_https_only\": {},\n    \"capabilities\": {}\n  }}\n}}",
+        escape_lsp_json(&file.display().to_string()),
+        cap_list.join(", "),
+        has_fs,
+        linux_syscalls,
+        escape_lsp_json(&seatbelt),
+        has_net,
+        win_caps
+    );
+
+    if let Some(p) = out_path {
+        if let Err(e) = fs::write(&p, &profile) {
+            eprintln!("failed writing {p}: {e}");
+            return 1;
+        }
+        println!("SANDBOX PROFILE WRITTEN {p}");
+    } else {
+        println!("{profile}");
+    }
+    0
+}

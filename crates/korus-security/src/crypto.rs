@@ -491,4 +491,132 @@ mod tests {
         assert_ne!(k1, k2);
         assert_eq!(k1.len(), 64);
     }
+
+    #[test]
+    fn aead_totp_hex_and_luhn_work_end_to_end() {
+        let hexed = hex_encode(b"Korus");
+        assert_eq!(hexed, "4b6f727573");
+        assert_eq!(hex_decode(&hexed).unwrap(), b"Korus");
+
+        let box_ct = aead_encrypt_hex(b"master-key-256", b"nonce-1", b"confidential agent payload");
+        let pt = aead_decrypt_hex(b"master-key-256", b"nonce-1", &box_ct).unwrap();
+        assert_eq!(pt, b"confidential agent payload");
+        assert!(aead_decrypt_hex(b"wrong-key", b"nonce-1", &box_ct).is_err());
+
+        let code1 = totp_generate_step(b"otp-seed", 1000);
+        let code2 = totp_generate_step(b"otp-seed", 1000);
+        let code3 = totp_generate_step(b"otp-seed", 1001);
+        assert_eq!(code1.len(), 6);
+        assert_eq!(code1, code2);
+        assert_ne!(code1, code3);
+
+        assert!(luhn_valid("4111111111111111"));
+        assert!(!luhn_valid("4111111111111112"));
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.len() % 2 != 0 {
+        return Err("odd hex length".into());
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or_else(|| "invalid hex".to_string())? as u8;
+        let lo = (pair[1] as char).to_digit(16).ok_or_else(|| "invalid hex".to_string())? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+/// Pure-Rust Encrypt-then-MAC AEAD using SHA-256 CTR keystream + HMAC-SHA256 authentication tag.
+pub fn aead_encrypt_hex(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> String {
+    let enc_key = hmac_sha256_bytes(key, b"aead-enc");
+    let mac_key = hmac_sha256_bytes(key, b"aead-mac");
+    let mut ct = Vec::with_capacity(plaintext.len());
+    for (i, &b) in plaintext.iter().enumerate() {
+        let block_idx = (i / 32) as u32;
+        if i % 32 == 0 {
+            // generate 32-byte keystream block below
+        }
+        let mut ctr_in = Vec::with_capacity(enc_key.len() + nonce.len() + 4);
+        ctr_in.extend_from_slice(&enc_key);
+        ctr_in.extend_from_slice(nonce);
+        ctr_in.extend_from_slice(&block_idx.to_be_bytes());
+        let ks = sha256_bytes(&ctr_in);
+        ct.push(b ^ ks[i % 32]);
+    }
+    let mut mac_in = Vec::with_capacity(nonce.len() + ct.len());
+    mac_in.extend_from_slice(nonce);
+    mac_in.extend_from_slice(&ct);
+    let tag = hmac_sha256_bytes(&mac_key, &mac_in);
+    format!("{}.{}", hex_encode(&ct), hex_encode(&tag))
+}
+
+pub fn aead_decrypt_hex(key: &[u8], nonce: &[u8], sealed: &str) -> Result<Vec<u8>, String> {
+    let Some((ct_hex, tag_hex)) = sealed.split_once('.') else {
+        return Err("invalid AEAD format".into());
+    };
+    let ct = hex_decode(ct_hex)?;
+    let mac_key = hmac_sha256_bytes(key, b"aead-mac");
+    let mut mac_in = Vec::with_capacity(nonce.len() + ct.len());
+    mac_in.extend_from_slice(nonce);
+    mac_in.extend_from_slice(&ct);
+    let expected_tag = hex_encode(&hmac_sha256_bytes(&mac_key, &mac_in));
+    if !constant_time_eq(expected_tag.as_bytes(), tag_hex.as_bytes()) {
+        return Err("AEAD authentication failed".into());
+    }
+    let enc_key = hmac_sha256_bytes(key, b"aead-enc");
+    let mut pt = Vec::with_capacity(ct.len());
+    for (i, &b) in ct.iter().enumerate() {
+        let block_idx = (i / 32) as u32;
+        let mut ctr_in = Vec::with_capacity(enc_key.len() + nonce.len() + 4);
+        ctr_in.extend_from_slice(&enc_key);
+        ctr_in.extend_from_slice(nonce);
+        ctr_in.extend_from_slice(&block_idx.to_be_bytes());
+        let ks = sha256_bytes(&ctr_in);
+        pt.push(b ^ ks[i % 32]);
+    }
+    Ok(pt)
+}
+
+/// Pure-Rust HMAC-SHA256 6-digit TOTP generator (RFC 4226 / 6238 dynamic truncation).
+pub fn totp_generate_step(secret: &[u8], step: u64) -> String {
+    let digest = hmac_sha256_bytes(secret, &step.to_be_bytes());
+    let offset = (digest[31] & 0x0f) as usize;
+    let bin = (((digest[offset] & 0x7f) as u32) << 24)
+        | ((digest[offset + 1] as u32) << 16)
+        | ((digest[offset + 2] as u32) << 8)
+        | (digest[offset + 3] as u32);
+    format!("{:06}", bin % 1_000_000)
+}
+
+pub fn luhn_valid(digits: &str) -> bool {
+    let clean: Vec<u32> = digits
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .filter_map(|c| c.to_digit(10))
+        .collect();
+    if clean.len() < 12 {
+        return false;
+    }
+    let mut sum = 0u32;
+    for (idx, &d) in clean.iter().rev().enumerate() {
+        if idx % 2 == 1 {
+            let dbl = d * 2;
+            sum += if dbl > 9 { dbl - 9 } else { dbl };
+        } else {
+            sum += d;
+        }
+    }
+    sum % 10 == 0
 }

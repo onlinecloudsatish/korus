@@ -77,6 +77,18 @@ pub const SUPPORTED_LANGUAGES: &[LanguageSpec] = &[
     LanguageSpec { id: "nix", display_name: "Nix", extensions: &["nix"], filenames: &["flake.nix", "default.nix"], ecosystem: "Build / Supply Chain" },
     LanguageSpec { id: "lisp", display_name: "Lisp / Scheme / Racket", extensions: &["lisp", "cl", "scm", "rkt"], filenames: &[], ecosystem: "Functional / Symbolic" },
     LanguageSpec { id: "elm", display_name: "Elm / ReScript", extensions: &["elm", "res", "re"], filenames: &["elm.json", "rescript.json"], ecosystem: "Typed Web Frontend" },
+    LanguageSpec { id: "odin", display_name: "Odin", extensions: &["odin"], filenames: &[], ecosystem: "Systems / Graphics" },
+    LanguageSpec { id: "cairo", display_name: "Cairo (Starknet Web3)", extensions: &["cairo"], filenames: &["Scarb.toml"], ecosystem: "Web3 / ZK Contracts" },
+    LanguageSpec { id: "tcl", display_name: "Tcl", extensions: &["tcl"], filenames: &[], ecosystem: "Embedded / Automation" },
+    LanguageSpec { id: "awk", display_name: "AWK", extensions: &["awk"], filenames: &[], ecosystem: "Unix CLI / Data" },
+    LanguageSpec { id: "hbs", display_name: "Handlebars / Mustache", extensions: &["hbs", "mustache"], filenames: &[], ecosystem: "Web Templates" },
+    LanguageSpec { id: "ejs", display_name: "EJS Templates", extensions: &["ejs"], filenames: &[], ecosystem: "Node.js Templates" },
+    LanguageSpec { id: "pug", display_name: "Pug / Jade", extensions: &["pug"], filenames: &[], ecosystem: "Node.js Templates" },
+    LanguageSpec { id: "twig", display_name: "Twig Templates", extensions: &["twig"], filenames: &[], ecosystem: "PHP Templates" },
+    LanguageSpec { id: "freemarker", display_name: "FreeMarker / Velocity", extensions: &["ftl", "vm"], filenames: &[], ecosystem: "JVM Templates" },
+    LanguageSpec { id: "systemd", display_name: "Systemd Service Units", extensions: &["service", "socket", "timer"], filenames: &[], ecosystem: "Linux Daemon" },
+    LanguageSpec { id: "assembly", display_name: "Assembly (x86 / ARM)", extensions: &["asm", "s"], filenames: &[], ecosystem: "Low-Level / Bare Metal" },
+    LanguageSpec { id: "wgsl", display_name: "WGSL / GLSL Shaders", extensions: &["wgsl", "glsl"], filenames: &[], ecosystem: "GPU / Compute" },
     LanguageSpec { id: "config", display_name: "Config / JSON / TOML / ENV", extensions: &["json", "toml", "ini", "cfg", "conf", "env", "xml", "properties"], filenames: &[".env", ".env.local", ".env.production"], ecosystem: "Configuration" },
 ];
 
@@ -109,8 +121,8 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn detects_all_68_languages_including_backends_and_frontend() {
-        assert_eq!(SUPPORTED_LANGUAGES.len(), 68);
+    fn detects_all_80_languages_including_backends_templates_and_system() {
+        assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
         let cases = [
             ("Jenkinsfile", "groovy"),
             ("Pipeline.groovy", "groovy"),
@@ -146,6 +158,18 @@ mod tests {
             ("flake.nix", "nix"),
             ("macro.lisp", "lisp"),
             ("Main.elm", "elm"),
+            ("engine.odin", "odin"),
+            ("contract.cairo", "cairo"),
+            ("script.tcl", "tcl"),
+            ("parse.awk", "awk"),
+            ("view.hbs", "hbs"),
+            ("page.ejs", "ejs"),
+            ("layout.pug", "pug"),
+            ("card.twig", "twig"),
+            ("mail.ftl", "freemarker"),
+            ("worker.service", "systemd"),
+            ("boot.asm", "assembly"),
+            ("shader.wgsl", "wgsl"),
         ];
         for (file, expected_id) in cases {
             let detected = detect_language(Path::new(file))

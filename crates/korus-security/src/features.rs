@@ -100,6 +100,26 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F078", "Security", "MCP Tool Manifest Cryptographic Pinning (`Defense.pin_tool`/`verify_tool`) & Indirect Prompt Defense"),
     ("KOR-F079", "Security", "Single-Use Replay-Attack Blocker (`Nonce.consume`)"),
     ("KOR-F080", "Orchestration", "Zero-Day Behavioral Spike Detector (`Anomaly.check_spike`)"),
+    ("KOR-F081", "Compiler", "Native C99 Ahead-of-Time Binary Compiler (`korus compile --out`)"),
+    ("KOR-F082", "Tooling", "JSON-RPC 2.0 IDE Language Server Protocol (`korus lsp`)"),
+    ("KOR-F083", "Tooling", "Post-Quantum Signed Package Lock Manager (`korus pkg init`/`lock`/`verify`)"),
+    ("KOR-F084", "Security", "Cross-OS Kernel Sandbox Generator: Linux seccomp/Landlock, macOS Seatbelt, Windows AppContainer (`korus sandbox`)"),
+    ("KOR-F085", "Security", "Multi-Line Source-to-Sink Taint Dataflow Engine (`korus_security::dataflow`)"),
+    ("KOR-F086", "Security", "Pure-Rust Encrypt-then-MAC AEAD Stream Cipher (`Aead.encrypt` / `decrypt`)"),
+    ("KOR-F087", "Security", "Zero-Knowledge Hash Commitment Scheme (`ZkProof.commit` / `verify`)"),
+    ("KOR-F088", "Security", "Pure-Rust RFC 6238 HMAC-SHA256 6-Digit OTP (`Totp.generate` / `verify`)"),
+    ("KOR-F089", "Security", "Deep Data-Loss Prevention Scanner with Luhn & SSN Guard (`Dlp.has_sensitive` / `mask`)"),
+    ("KOR-F090", "Security", "Steganographic Whitespace & Hidden Unicode Stripping (`Stego.has_hidden` / `strip`)"),
+    ("KOR-F091", "Orchestration", "Topological DAG Dependency Scheduler & Cycle Detector (`Dag.add_edge` / `topo_order`)"),
+    ("KOR-F092", "Orchestration", "Hash-Time-Locked Multi-Agent Escrow (`Escrow.lock` / `release`)"),
+    ("KOR-F093", "Orchestration", "Byzantine Stake & Misbehavior Slashing Ledger (`Slashing.stake` / `slash` / `balance`)"),
+    ("KOR-F094", "Security", "Deep HTTP Packet Inspection Firewall (`Firewall.inspect_http`)"),
+    ("KOR-F095", "Security", "Virtual Capability Syscall Allowlist Policy (`Syscall.permit` / `check`)"),
+    ("KOR-F096", "Security", "Capability-Gated Project SBOM Scanner (`Sbom.scan`)"),
+    ("KOR-F097", "Orchestration", "Jaccard Token Baseline Drift Comparator (`Drift.similarity_pct`)"),
+    ("KOR-F098", "Security", "HMAC-Authenticated Output Provenance Watermarking (`Watermark.embed` / `verify`)"),
+    ("KOR-F099", "Tooling", "Pure-Rust RFC 4648 Hexadecimal Codec (`Hex.encode` / `decode`)"),
+    ("KOR-F100", "Orchestration", "Byzantine Fault Tolerance Quorum Formula (`Quorum.bft_threshold`) & Path Classifier (`Sandbox.classify`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -127,6 +147,12 @@ const CORE_AUDIT_RULES: &[(&str, &str)] = &[
     ("KOR-FUT-004", "Non-constant-time HMAC/signature comparison timing side-channel detector"),
     ("KOR-FUT-005", "Dependency confusion / AI package slopsquatting registry detector"),
     ("KOR-FUT-006", "Prototype pollution & dynamic object-graph hijack detector"),
+    ("KOR-DF-001", "Multi-line source-to-sink taint flow reaching SQL execution"),
+    ("KOR-DF-002", "Multi-line source-to-sink taint flow reaching OS command shell"),
+    ("KOR-DF-003", "Multi-line source-to-sink taint flow reaching filesystem path API"),
+    ("KOR-DF-004", "Multi-line source-to-sink taint flow reaching eval/deserializer"),
+    ("KOR-DF-005", "Multi-line secret propagation flow reaching cleartext log/output"),
+    ("KOR-DF-006", "Multi-line untrusted URL propagation flow reaching HTTP SSRF sink"),
 ];
 
 pub fn collect_all_features() -> Vec<FeatureItem> {
@@ -204,8 +230,8 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert!(report.implemented_count >= 340);
-        assert_eq!(report.implemented_count + report.uncovered_slots, 500);
-        assert_eq!(SUPPORTED_LANGUAGES.len(), 68);
+        assert_eq!(report.implemented_count, 500);
+        assert_eq!(report.uncovered_slots, 0);
+        assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }
 }

@@ -1,0 +1,1145 @@
+use korus_ast::*;
+use korus_lexer::Span;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Unit,
+    Any,
+    List(Box<Type>),
+    Map(Box<Type>, Box<Type>),
+    Struct(String),
+    Enum(String),
+    Refinement {
+        name: String,
+        base: Box<Type>,
+    },
+    AgentHandle(String),
+    Range,
+    Module(String),
+}
+
+impl Type {
+    pub fn unwrap_refinement(&self) -> &Type {
+        match self {
+            Type::Refinement { base, .. } => base.unwrap_refinement(),
+            other => other,
+        }
+    }
+
+    pub fn is_compatible(&self, expected: &Type) -> bool {
+        if *self == Type::Any || *expected == Type::Any {
+            return true;
+        }
+        let a = self.unwrap_refinement();
+        let b = expected.unwrap_refinement();
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Type::List(x), Type::List(y)) => x.is_compatible(y),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => k1.is_compatible(k2) && v1.is_compatible(v2),
+            (Type::Float, Type::Int) => false,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemaError {
+    pub message: String,
+    pub span: Span,
+}
+
+impl fmt::Display for SemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "type/effect error at {}:{}: {}",
+            self.span.line, self.span.col, self.message
+        )
+    }
+}
+
+impl std::error::Error for SemaError {}
+
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub params: Vec<Type>,
+    pub ret: Type,
+    pub needs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentInfo {
+    pub needs: Vec<String>,
+    pub ask_param: Option<Type>,
+    pub ask_ret: Option<Type>,
+    pub tell_param: Option<Type>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SemanticInfo {
+    pub functions: HashMap<String, FnSig>,
+    pub structs: HashMap<String, HashMap<String, Type>>,
+    pub enums: HashMap<String, HashMap<String, Vec<Type>>>,
+    pub refinements: HashMap<String, (Type, Expr)>,
+    pub agents: HashMap<String, AgentInfo>,
+    pub protocols: HashMap<String, Vec<ProtocolEdge>>,
+}
+
+#[derive(Debug, Clone)]
+struct VarBinding {
+    ty: Type,
+    mutable: bool,
+}
+
+pub fn check_program(program: &Program) -> Result<SemanticInfo, Vec<SemaError>> {
+    let mut checker = Checker::new();
+    checker.collect_declarations(program);
+    checker.check_items(program);
+    if checker.errors.is_empty() {
+        Ok(checker.info)
+    } else {
+        Err(checker.errors)
+    }
+}
+
+struct Checker {
+    info: SemanticInfo,
+    scopes: Vec<HashMap<String, VarBinding>>,
+    active_caps: HashSet<String>,
+    current_return_type: Type,
+    errors: Vec<SemaError>,
+}
+
+impl Checker {
+    fn new() -> Self {
+        let mut functions = HashMap::new();
+        for (name, params, ret, needs) in [
+            ("print", vec![Type::Any], Type::Unit, &[] as &[&str]),
+            ("println", vec![Type::Any], Type::Unit, &[]),
+            ("len", vec![Type::Any], Type::Int, &[]),
+            ("str", vec![Type::Any], Type::Str, &[]),
+            ("int", vec![Type::Any], Type::Int, &[]),
+            ("push", vec![Type::Any, Type::Any], Type::Unit, &[]),
+            ("keys", vec![Type::Any], Type::List(Box::new(Type::Str)), &[]),
+            ("contains", vec![Type::Str, Type::Str], Type::Bool, &[]),
+            ("split", vec![Type::Str, Type::Str], Type::List(Box::new(Type::Str)), &[]),
+            ("join", vec![Type::List(Box::new(Type::Str)), Type::Str], Type::Str, &[]),
+            ("trim", vec![Type::Str], Type::Str, &[]),
+            ("json_get", vec![Type::Str, Type::Str], Type::Str, &[]),
+            ("assert_eq", vec![Type::Any, Type::Any], Type::Unit, &[]),
+        ] {
+            functions.insert(
+                name.to_string(),
+                FnSig {
+                    params,
+                    ret,
+                    needs: needs.iter().map(|s| (*s).to_string()).collect(),
+                },
+            );
+        }
+
+        Self {
+            info: SemanticInfo {
+                functions,
+                structs: HashMap::new(),
+                enums: HashMap::new(),
+                refinements: HashMap::new(),
+                agents: HashMap::new(),
+                protocols: HashMap::new(),
+            },
+            scopes: vec![HashMap::new()],
+            active_caps: HashSet::new(),
+            current_return_type: Type::Unit,
+            errors: Vec::new(),
+        }
+    }
+
+    fn err(&mut self, span: Span, msg: impl Into<String>) {
+        self.errors.push(SemaError {
+            message: msg.into(),
+            span,
+        });
+    }
+
+    fn resolve_type(&self, te: &TypeExpr) -> Type {
+        match te.name.as_str() {
+            "Int" => Type::Int,
+            "Float" => Type::Float,
+            "Bool" => Type::Bool,
+            "Str" => Type::Str,
+            "Unit" => Type::Unit,
+            "Any" => Type::Any,
+            "List" => {
+                let inner = te
+                    .args
+                    .first()
+                    .map(|t| self.resolve_type(t))
+                    .unwrap_or(Type::Any);
+                Type::List(Box::new(inner))
+            }
+            "Map" => {
+                let k = te
+                    .args
+                    .first()
+                    .map(|t| self.resolve_type(t))
+                    .unwrap_or(Type::Str);
+                let v = te
+                    .args
+                    .get(1)
+                    .map(|t| self.resolve_type(t))
+                    .unwrap_or(Type::Any);
+                Type::Map(Box::new(k), Box::new(v))
+            }
+            "Agent" => {
+                let inner = te
+                    .args
+                    .first()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "Any".to_string());
+                Type::AgentHandle(inner)
+            }
+            other => {
+                if let Some((base, _)) = self.info.refinements.get(other) {
+                    Type::Refinement {
+                        name: other.to_string(),
+                        base: Box::new(base.clone()),
+                    }
+                } else if self.info.structs.contains_key(other) {
+                    Type::Struct(other.to_string())
+                } else if self.info.enums.contains_key(other) {
+                    Type::Enum(other.to_string())
+                } else {
+                    Type::Any
+                }
+            }
+        }
+    }
+
+    fn collect_declarations(&mut self, program: &Program) {
+        // Pass 1: user types & protocols
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    self.info.structs.insert(s.name.clone(), HashMap::new());
+                }
+                Item::Enum(e) => {
+                    self.info.enums.insert(e.name.clone(), HashMap::new());
+                }
+                Item::TypeAlias(t) => {
+                    let base = self.resolve_type(&t.base_type);
+                    self.info
+                        .refinements
+                        .insert(t.name.clone(), (base, t.predicate.clone()));
+                }
+                Item::Protocol(p) => {
+                    self.info.protocols.insert(p.name.clone(), p.edges.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: struct fields, enum variants, functions, workflows, tools, agents
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    let mut map = HashMap::new();
+                    for f in &s.fields {
+                        map.insert(f.name.clone(), self.resolve_type(&f.ty));
+                    }
+                    self.info.structs.insert(s.name.clone(), map);
+                }
+                Item::Enum(e) => {
+                    let mut map = HashMap::new();
+                    for v in &e.variants {
+                        let tys = v.payload.iter().map(|t| self.resolve_type(t)).collect();
+                        map.insert(v.name.clone(), tys);
+                    }
+                    self.info.enums.insert(e.name.clone(), map);
+                }
+                Item::Fn(f) | Item::Workflow(f) => {
+                    let params = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                    let ret = f
+                        .return_type
+                        .as_ref()
+                        .map(|t| self.resolve_type(t))
+                        .unwrap_or(Type::Unit);
+                    self.info.functions.insert(
+                        f.name.clone(),
+                        FnSig {
+                            params,
+                            ret,
+                            needs: f.needs.clone(),
+                        },
+                    );
+                }
+                Item::Tool(t) => {
+                    let params = t.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                    let ret = t
+                        .return_type
+                        .as_ref()
+                        .map(|ty| self.resolve_type(ty))
+                        .unwrap_or(Type::Unit);
+                    self.info.functions.insert(
+                        t.name.clone(),
+                        FnSig {
+                            params,
+                            ret,
+                            needs: t.needs.clone(),
+                        },
+                    );
+                }
+                Item::Agent(a) => {
+                    let mut ask_param = None;
+                    let mut ask_ret = None;
+                    let mut tell_param = None;
+                    for h in &a.handlers {
+                        match h.mode {
+                            MessageMode::Ask => {
+                                ask_param = h.params.first().map(|p| self.resolve_type(&p.ty));
+                                ask_ret = Some(
+                                    h.return_type
+                                        .as_ref()
+                                        .map(|t| self.resolve_type(t))
+                                        .unwrap_or(Type::Str),
+                                );
+                            }
+                            MessageMode::Tell => {
+                                tell_param = h.params.first().map(|p| self.resolve_type(&p.ty));
+                            }
+                        }
+                    }
+                    self.info.agents.insert(
+                        a.name.clone(),
+                        AgentInfo {
+                            needs: a.needs.clone(),
+                            ask_param,
+                            ask_ret,
+                            tell_param,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn bind(&mut self, name: String, ty: Type, mutable: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, VarBinding { ty, mutable });
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&VarBinding> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(b) = scope.get(name) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    fn require_capability(&mut self, cap: &str, span: Span) {
+        if !self.active_caps.contains(cap) {
+            self.err(
+                span,
+                format!(
+                    "missing capability `{cap}`: add `needs {{ {cap} }}` or wrap with `provide {{ {cap}: ... }}`"
+                ),
+            );
+        }
+    }
+
+    fn check_items(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                Item::Fn(f) | Item::Workflow(f) => self.check_fn(f),
+                Item::Tool(t) => {
+                    let decl = FnDecl {
+                        is_pub: t.is_pub,
+                        is_workflow: false,
+                        name: t.name.clone(),
+                        params: t.params.clone(),
+                        return_type: t.return_type.clone(),
+                        needs: t.needs.clone(),
+                        body: t.body.clone(),
+                        span: t.span,
+                    };
+                    self.check_fn(&decl);
+                }
+                Item::Agent(a) => self.check_agent(a),
+                Item::Test(t) => {
+                    self.push_scope();
+                    self.active_caps.clear();
+                    self.current_return_type = Type::Unit;
+                    self.check_block(&t.body);
+                    self.pop_scope();
+                }
+                Item::Protocol(p) => self.check_protocol(p),
+                _ => {}
+            }
+        }
+    }
+
+    fn check_protocol(&mut self, p: &ProtocolDecl) {
+        for edge in &p.edges {
+            if !self.info.agents.is_empty()
+                && !self.info.agents.contains_key(&edge.from)
+                && edge.from != "User"
+                && edge.from != "Orchestrator"
+            {
+                self.err(
+                    edge.span,
+                    format!(
+                        "protocol `{}` references undeclared agent `{}`",
+                        p.name, edge.from
+                    ),
+                );
+            }
+            if !self.info.agents.is_empty()
+                && !self.info.agents.contains_key(&edge.to)
+                && edge.to != "User"
+                && edge.to != "Orchestrator"
+                && edge.to != "Done"
+            {
+                self.err(
+                    edge.span,
+                    format!(
+                        "protocol `{}` references undeclared agent `{}`",
+                        p.name, edge.to
+                    ),
+                );
+            }
+        }
+    }
+
+    fn check_fn(&mut self, f: &FnDecl) {
+        self.push_scope();
+        let prev_caps = self.active_caps.clone();
+        self.active_caps = f.needs.iter().cloned().collect();
+        let ret = f
+            .return_type
+            .as_ref()
+            .map(|t| self.resolve_type(t))
+            .unwrap_or(Type::Unit);
+        self.current_return_type = ret.clone();
+
+        for p in &f.params {
+            let pty = self.resolve_type(&p.ty);
+            self.bind(p.name.clone(), pty, false);
+        }
+        let body_ty = self.check_block(&f.body);
+        if ret != Type::Unit && !body_ty.is_compatible(&ret) {
+            self.err(
+                f.body.span,
+                format!(
+                    "function `{}` expects return type {:?}, got {:?}",
+                    f.name, ret, body_ty
+                ),
+            );
+        }
+        self.active_caps = prev_caps;
+        self.pop_scope();
+    }
+
+    fn check_agent(&mut self, a: &AgentDecl) {
+        if let Some(m) = &a.model {
+            let mty = self.check_expr(m);
+            if !mty.is_compatible(&Type::Str) {
+                self.err(m.span, "agent `model` must be a Str");
+            }
+        }
+        if let Some(s) = &a.system {
+            let sty = self.check_expr(s);
+            if !sty.is_compatible(&Type::Str) {
+                self.err(s.span, "agent `system` must be a Str");
+            }
+        }
+        for al in &a.allows {
+            let vty = self.check_expr(&al.value);
+            if !vty.is_compatible(&Type::Int) {
+                self.err(al.span, format!("allowance `{}` must be an Int", al.key));
+            }
+        }
+
+        let prev_caps = self.active_caps.clone();
+        self.active_caps = a.needs.iter().cloned().collect();
+        for h in &a.handlers {
+            self.push_scope();
+            for p in &h.params {
+                let ty = self.resolve_type(&p.ty);
+                self.bind(p.name.clone(), ty, false);
+            }
+            let expected = h
+                .return_type
+                .as_ref()
+                .map(|t| self.resolve_type(t))
+                .unwrap_or(Type::Unit);
+            self.current_return_type = expected.clone();
+            let got = self.check_block(&h.body);
+            if expected != Type::Unit && !got.is_compatible(&expected) {
+                self.err(
+                    h.span,
+                    format!(
+                        "agent `{}` handler `{}` expected {:?}, got {:?}",
+                        a.name, h.name, expected, got
+                    ),
+                );
+            }
+            self.pop_scope();
+        }
+        self.active_caps = prev_caps;
+    }
+
+    fn check_block(&mut self, block: &Block) -> Type {
+        self.push_scope();
+        for stmt in &block.stmts {
+            self.check_stmt(stmt);
+        }
+        let ty = if let Some(tail) = &block.tail {
+            self.check_expr(tail)
+        } else {
+            Type::Unit
+        };
+        self.pop_scope();
+        ty
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let vty = self.check_expr(value);
+                let final_ty = if let Some(te) = ty {
+                    let declared = self.resolve_type(te);
+                    if !vty.is_compatible(&declared) {
+                        self.err(
+                            *span,
+                            format!(
+                                "type mismatch in `let {name}`: expected {:?}, got {:?}",
+                                declared, vty
+                            ),
+                        );
+                    }
+                    if let Type::Refinement { name: rname, .. } = &declared {
+                        self.check_literal_refinement(rname, value, *span);
+                    }
+                    declared
+                } else {
+                    vty
+                };
+                self.bind(name.clone(), final_ty, *mutable);
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+                ..
+            } => {
+                if let ExprKind::Ident(name) = &target.kind {
+                    if let Some(b) = self.lookup(name).cloned() {
+                        if !b.mutable {
+                            self.err(*span, format!("cannot assign to immutable variable `{name}`"));
+                        }
+                        let vty = self.check_expr(value);
+                        if !vty.is_compatible(&b.ty) {
+                            self.err(
+                                *span,
+                                format!("cannot assign {:?} to `{name}` of type {:?}", vty, b.ty),
+                            );
+                        }
+                    } else {
+                        self.err(*span, format!("undefined variable `{name}`"));
+                    }
+                } else {
+                    self.check_expr(target);
+                    self.check_expr(value);
+                }
+            }
+            Stmt::While { cond, body, span } => {
+                let cty = self.check_expr(cond);
+                if !cty.is_compatible(&Type::Bool) {
+                    self.err(*span, format!("`while` condition must be Bool, got {:?}", cty));
+                }
+                self.check_block(body);
+            }
+            Stmt::For {
+                var,
+                iter,
+                body,
+                span,
+            } => {
+                let ity = self.check_expr(iter);
+                let elem_ty = match ity.unwrap_refinement() {
+                    Type::Range => Type::Int,
+                    Type::List(inner) => (**inner).clone(),
+                    Type::Any => Type::Any,
+                    other => {
+                        self.err(*span, format!("cannot iterate over type {:?}", other));
+                        Type::Any
+                    }
+                };
+                self.push_scope();
+                self.bind(var.clone(), elem_ty, false);
+                self.check_block(body);
+                self.pop_scope();
+            }
+            Stmt::Return { value, span } => {
+                let rty = if let Some(v) = value {
+                    self.check_expr(v)
+                } else {
+                    Type::Unit
+                };
+                if !rty.is_compatible(&self.current_return_type) {
+                    self.err(
+                        *span,
+                        format!(
+                            "return type mismatch: expected {:?}, got {:?}",
+                            self.current_return_type, rty
+                        ),
+                    );
+                }
+            }
+            Stmt::Assert { cond, message, span } => {
+                let cty = self.check_expr(cond);
+                if !cty.is_compatible(&Type::Bool) {
+                    self.err(*span, format!("`assert` expects Bool, got {:?}", cty));
+                }
+                if let Some(m) = message {
+                    self.check_expr(m);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.check_expr(expr);
+            }
+        }
+    }
+
+    fn check_literal_refinement(&mut self, name: &str, expr: &Expr, span: Span) {
+        let Some((_, pred)) = self.info.refinements.get(name).cloned() else {
+            return;
+        };
+        if let ExprKind::Int(val) = expr.kind {
+            if let Some(ok) = eval_int_refinement(&pred, val) {
+                if !ok {
+                    self.err(
+                        span,
+                        format!("refinement `{name}` violated by compile-time constant {val}"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr) -> Type {
+        match &expr.kind {
+            ExprKind::Int(_) => Type::Int,
+            ExprKind::Float(_) => Type::Float,
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Str(_) => Type::Str,
+            ExprKind::InterpStr(parts) => {
+                for p in parts {
+                    if let StrPart::Expr(e) = p {
+                        self.check_expr(e);
+                    }
+                }
+                Type::Str
+            }
+            ExprKind::SelfRef => Type::Int,
+            ExprKind::Ident(name) => {
+                if matches!(name.as_str(), "Llm" | "Fs" | "Clock" | "Trace" | "Net") {
+                    return Type::Module(name.clone());
+                }
+                if let Some(b) = self.lookup(name) {
+                    b.ty.clone()
+                } else if self.info.enums.contains_key(name) {
+                    Type::Module(name.clone())
+                } else {
+                    self.err(expr.span, format!("undefined identifier `{name}`"));
+                    Type::Any
+                }
+            }
+            ExprKind::List(items) => {
+                let mut elem = Type::Any;
+                for (i, item) in items.iter().enumerate() {
+                    let t = self.check_expr(item);
+                    if i == 0 {
+                        elem = t;
+                    }
+                }
+                Type::List(Box::new(elem))
+            }
+            ExprKind::Map(entries) => {
+                let mut kt = Type::Str;
+                let mut vt = Type::Any;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    let kty = self.check_expr(k);
+                    let vty = self.check_expr(v);
+                    if i == 0 {
+                        kt = kty;
+                        vt = vty;
+                    }
+                }
+                Type::Map(Box::new(kt), Box::new(vt))
+            }
+            ExprKind::StructInit { name, fields } => {
+                let Some(def) = self.info.structs.get(name).cloned() else {
+                    self.err(expr.span, format!("unknown struct `{name}`"));
+                    return Type::Any;
+                };
+                for f in fields {
+                    let vty = self.check_expr(&f.value);
+                    if let Some(expected) = def.get(&f.name) {
+                        if !vty.is_compatible(expected) {
+                            self.err(
+                                f.span,
+                                format!(
+                                    "field `{name}.{}` expected {:?}, got {:?}",
+                                    f.name, expected, vty
+                                ),
+                            );
+                        }
+                    } else {
+                        self.err(f.span, format!("struct `{name}` has no field `{}`", f.name));
+                    }
+                }
+                Type::Struct(name.clone())
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let ty = self.check_expr(inner);
+                match op {
+                    UnaryOp::Neg => ty,
+                    UnaryOp::Not => Type::Bool,
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                if *op == BinOp::Pipe {
+                    let lty = self.check_expr(left);
+                    return match &right.kind {
+                        ExprKind::Ident(fn_name) => self.check_call_by_name(fn_name, vec![lty], right.span),
+                        ExprKind::Call { callee, args } => {
+                            let mut arg_tys = vec![lty];
+                            for a in args {
+                                arg_tys.push(self.check_expr(a));
+                            }
+                            if let ExprKind::Ident(fn_name) = &callee.kind {
+                                self.check_call_by_name(fn_name, arg_tys, expr.span)
+                            } else {
+                                self.check_expr(callee);
+                                Type::Any
+                            }
+                        }
+                        _ => {
+                            self.check_expr(right);
+                            Type::Any
+                        }
+                    };
+                }
+                let lty = self.check_expr(left);
+                let rty = self.check_expr(right);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        if *op == BinOp::Add
+                            && (lty.unwrap_refinement() == &Type::Str
+                                || rty.unwrap_refinement() == &Type::Str)
+                        {
+                            Type::Str
+                        } else if lty.unwrap_refinement() == &Type::Float
+                            || rty.unwrap_refinement() == &Type::Float
+                        {
+                            Type::Float
+                        } else {
+                            lty
+                        }
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Type::Bool,
+                    BinOp::And | BinOp::Or => Type::Bool,
+                    BinOp::Range => Type::Range,
+                    BinOp::Pipe => unreachable!(),
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let arg_tys: Vec<Type> = args.iter().map(|a| self.check_expr(a)).collect();
+                match &callee.kind {
+                    ExprKind::Ident(name) => self.check_call_by_name(name, arg_tys, expr.span),
+                    ExprKind::Field { object, field } => {
+                        if let ExprKind::Ident(mod_name) = &object.kind {
+                            if let Some(variants) = self.info.enums.get(mod_name) {
+                                if variants.contains_key(field) {
+                                    return Type::Enum(mod_name.clone());
+                                }
+                            }
+                            return self.check_builtin_module_call(mod_name, field, &arg_tys, expr.span);
+                        }
+                        self.check_expr(object);
+                        Type::Any
+                    }
+                    _ => {
+                        self.check_expr(callee);
+                        Type::Any
+                    }
+                }
+            }
+            ExprKind::Field { object, field } => {
+                let oty = self.check_expr(object);
+                match oty.unwrap_refinement() {
+                    Type::Struct(sname) => {
+                        if let Some(fields) = self.info.structs.get(sname) {
+                            if let Some(fty) = fields.get(field) {
+                                return fty.clone();
+                            }
+                        }
+                        self.err(expr.span, format!("unknown field `{sname}.{field}`"));
+                        Type::Any
+                    }
+                    Type::Module(m) => {
+                        if let Some(variants) = self.info.enums.get(m) {
+                            if variants.contains_key(field) {
+                                return Type::Enum(m.clone());
+                            }
+                        }
+                        Type::Any
+                    }
+                    _ => Type::Any,
+                }
+            }
+            ExprKind::Index { object, index } => {
+                let oty = self.check_expr(object);
+                self.check_expr(index);
+                match oty.unwrap_refinement() {
+                    Type::List(inner) => (**inner).clone(),
+                    Type::Map(_, val) => (**val).clone(),
+                    _ => Type::Any,
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let cty = self.check_expr(cond);
+                if !cty.is_compatible(&Type::Bool) {
+                    self.err(cond.span, format!("`if` condition must be Bool, got {:?}", cty));
+                }
+                let t1 = self.check_block(then_block);
+                if let Some(eb) = else_block {
+                    let _t2 = self.check_block(eb);
+                    t1
+                } else {
+                    Type::Unit
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let sty = self.check_expr(scrutinee);
+                let mut ret = Type::Any;
+                for (i, arm) in arms.iter().enumerate() {
+                    self.push_scope();
+                    self.bind_pattern(&arm.pattern, &sty);
+                    let aty = self.check_expr(&arm.body);
+                    if i == 0 {
+                        ret = aty;
+                    }
+                    self.pop_scope();
+                }
+                ret
+            }
+            ExprKind::Block(b) => self.check_block(b),
+            ExprKind::Spawn { agent, init_fields } => {
+                for f in init_fields {
+                    self.check_expr(&f.value);
+                }
+                if !self.info.agents.contains_key(agent) {
+                    self.err(expr.span, format!("cannot spawn undeclared agent `{agent}`"));
+                }
+                Type::AgentHandle(agent.clone())
+            }
+            ExprKind::Ask { target, payload } => {
+                let tty = self.check_expr(target);
+                let pty = self.check_expr(payload);
+                match tty.unwrap_refinement() {
+                    Type::AgentHandle(agent_name) => {
+                        if let Some(ainfo) = self.info.agents.get(agent_name).cloned() {
+                            for cap in &ainfo.needs {
+                                self.require_capability(cap, expr.span);
+                            }
+                            if let Some(expected_p) = ainfo.ask_param {
+                                if !pty.is_compatible(&expected_p) {
+                                    self.err(
+                                        payload.span,
+                                        format!(
+                                            "agent `{agent_name}` expects ask payload {:?}, got {:?}",
+                                            expected_p, pty
+                                        ),
+                                    );
+                                }
+                            }
+                            ainfo.ask_ret.unwrap_or(Type::Str)
+                        } else {
+                            Type::Any
+                        }
+                    }
+                    Type::Any => Type::Any,
+                    other => {
+                        self.err(
+                            target.span,
+                            format!("`ask` target must be an Agent handle, got {:?}", other),
+                        );
+                        Type::Any
+                    }
+                }
+            }
+            ExprKind::Tell { target, payload } => {
+                let tty = self.check_expr(target);
+                self.check_expr(payload);
+                if let Type::AgentHandle(agent_name) = tty.unwrap_refinement() {
+                    if let Some(ainfo) = self.info.agents.get(agent_name).cloned() {
+                        for cap in &ainfo.needs {
+                            self.require_capability(cap, expr.span);
+                        }
+                    }
+                }
+                Type::Unit
+            }
+            ExprKind::Parallel { branches } => {
+                let is_named = branches.iter().all(|(l, _)| l.is_some());
+                let mut elem = Type::Any;
+                for (i, (_, br)) in branches.iter().enumerate() {
+                    let t = self.check_expr(br);
+                    if i == 0 {
+                        elem = t;
+                    }
+                }
+                if is_named {
+                    Type::Map(Box::new(Type::Str), Box::new(elem))
+                } else {
+                    Type::List(Box::new(elem))
+                }
+            }
+            ExprKind::Race { branches } => {
+                let mut first = Type::Any;
+                for (i, (_, br)) in branches.iter().enumerate() {
+                    let t = self.check_expr(br);
+                    if i == 0 {
+                        first = t;
+                    }
+                }
+                first
+            }
+            ExprKind::Retry { attempts, body } => {
+                let aty = self.check_expr(attempts);
+                if !aty.is_compatible(&Type::Int) {
+                    self.err(attempts.span, "`retry` attempts must be Int");
+                }
+                self.check_block(body)
+            }
+            ExprKind::Provide { bindings, body } => {
+                let prev = self.active_caps.clone();
+                for b in bindings {
+                    self.check_expr(&b.provider);
+                    self.active_caps.insert(b.capability.clone());
+                }
+                let ty = self.check_block(body);
+                self.active_caps = prev;
+                ty
+            }
+        }
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern, scrutinee_ty: &Type) {
+        match pat {
+            Pattern::Ident(name, _) => {
+                self.bind(name.clone(), scrutinee_ty.clone(), false);
+            }
+            Pattern::Variant { bindings, .. } => {
+                for b in bindings {
+                    self.bind_pattern(b, &Type::Any);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_call_by_name(&mut self, name: &str, arg_tys: Vec<Type>, span: Span) -> Type {
+        let Some(sig) = self.info.functions.get(name).cloned() else {
+            self.err(span, format!("undefined function `{name}`"));
+            return Type::Any;
+        };
+        if arg_tys.len() != sig.params.len() {
+            self.err(
+                span,
+                format!(
+                    "function `{name}` expects {} arguments, got {}",
+                    sig.params.len(),
+                    arg_tys.len()
+                ),
+            );
+        } else {
+            for (i, (got, exp)) in arg_tys.iter().zip(sig.params.iter()).enumerate() {
+                if !got.is_compatible(exp) {
+                    self.err(
+                        span,
+                        format!(
+                            "argument {} of `{name}` expected {:?}, got {:?}",
+                            i + 1,
+                            exp,
+                            got
+                        ),
+                    );
+                }
+            }
+        }
+        for cap in &sig.needs {
+            self.require_capability(cap, span);
+        }
+        sig.ret
+    }
+
+    fn check_builtin_module_call(
+        &mut self,
+        module: &str,
+        method: &str,
+        _args: &[Type],
+        span: Span,
+    ) -> Type {
+        match (module, method) {
+            ("Llm", "complete") | ("Llm", "chat") => {
+                self.require_capability("Llm", span);
+                Type::Str
+            }
+            ("Llm", "Scripted") | ("Llm", "RuleBased") | ("Llm", "Echo") | ("Llm", "Http") => Type::Any,
+            ("Fs", "read") => {
+                self.require_capability("Fs", span);
+                Type::Str
+            }
+            ("Fs", "write") | ("Fs", "exists") => {
+                self.require_capability("Fs", span);
+                Type::Bool
+            }
+            ("Fs", "Memory") | ("Fs", "Disk") => Type::Any,
+            ("Clock", "now") => {
+                self.require_capability("Clock", span);
+                Type::Int
+            }
+            ("Clock", "Fixed") | ("Clock", "System") => Type::Any,
+            ("Trace", "emit") => {
+                self.require_capability("Trace", span);
+                Type::Unit
+            }
+            ("Trace", "count") => {
+                self.require_capability("Trace", span);
+                Type::Int
+            }
+            ("Trace", "Ledger") => Type::Any,
+            _ => {
+                self.err(span, format!("unknown capability call `{module}.{method}`"));
+                Type::Any
+            }
+        }
+    }
+}
+
+fn eval_int_refinement(expr: &Expr, self_val: i64) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::Binary { op, left, right } => match op {
+            BinOp::And => Some(eval_int_refinement(left, self_val)? && eval_int_refinement(right, self_val)?),
+            BinOp::Or => Some(eval_int_refinement(left, self_val)? || eval_int_refinement(right, self_val)?),
+            BinOp::Ge => Some(eval_int_expr(left, self_val)? >= eval_int_expr(right, self_val)?),
+            BinOp::Gt => Some(eval_int_expr(left, self_val)? > eval_int_expr(right, self_val)?),
+            BinOp::Le => Some(eval_int_expr(left, self_val)? <= eval_int_expr(right, self_val)?),
+            BinOp::Lt => Some(eval_int_expr(left, self_val)? < eval_int_expr(right, self_val)?),
+            BinOp::Eq => Some(eval_int_expr(left, self_val)? == eval_int_expr(right, self_val)?),
+            BinOp::Ne => Some(eval_int_expr(left, self_val)? != eval_int_expr(right, self_val)?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_int_expr(expr: &Expr, self_val: i64) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::Int(n) => Some(*n),
+        ExprKind::SelfRef => Some(self_val),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Some(-eval_int_expr(expr, self_val)?),
+        ExprKind::Binary { op, left, right } => {
+            let l = eval_int_expr(left, self_val)?;
+            let r = eval_int_expr(right, self_val)?;
+            match op {
+                BinOp::Add => Some(l + r),
+                BinOp::Sub => Some(l - r),
+                BinOp::Mul => Some(l * r),
+                BinOp::Div if r != 0 => Some(l / r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use korus_parser::Parser;
+
+    #[test]
+    fn rejects_missing_capability() {
+        let src = r#"
+            fn bad() -> Str {
+                Llm.complete("A", "hi")
+            }
+        "#;
+        let prog = Parser::from_source(src).unwrap();
+        let errs = check_program(&prog).unwrap_err();
+        assert!(errs[0].message.contains("missing capability `Llm`"));
+    }
+
+    #[test]
+    fn accepts_provide_block_and_refinement() {
+        let src = r#"
+            type Confidence = Int where self >= 0 && self <= 100
+            fn good() -> Str {
+                let c: Confidence = 85
+                provide { Llm: Llm.Echo() } {
+                    Llm.complete("A", "score=${c}")
+                }
+            }
+        "#;
+        let prog = Parser::from_source(src).unwrap();
+        assert!(check_program(&prog).is_ok());
+    }
+
+    #[test]
+    fn rejects_refinement_violation() {
+        let src = r#"
+            type Confidence = Int where self >= 0 && self <= 100
+            fn bad() {
+                let c: Confidence = 150
+            }
+        "#;
+        let prog = Parser::from_source(src).unwrap();
+        let errs = check_program(&prog).unwrap_err();
+        assert!(errs[0].message.contains("refinement `Confidence` violated"));
+    }
+}

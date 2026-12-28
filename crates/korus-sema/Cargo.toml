@@ -1,0 +1,12 @@
+[package]
+name = "korus-sema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+korus-lexer = { path = "../korus-lexer" }
+korus-ast = { path = "../korus-ast" }
+
+[dev-dependencies]
+korus-parser = { path = "../korus-parser" }

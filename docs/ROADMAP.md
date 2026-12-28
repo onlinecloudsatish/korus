@@ -32,8 +32,8 @@
 - [x] End-to-end orchestration examples & automated test suite
 - [ ] Scale path toward 100k -> 1M+ LOC (stdlib, package registry, native LLVM/C backend, LSP, property fuzzer)
 
-## Milestone 6: Polyglot Security & 500-Feature Matrix (330 / 500 Covered)
-- [x] 68-language polyglot detector & 170 CWE-tagged cross-OS loophole rules across backend, frontend, mainframe, mobile, Web3, Rego, Nix, API, and IaC ecosystems (`korus languages`)
+## Milestone 6: Polyglot Security, Future Cyber Defenses & 500-Feature Matrix (342 / 500 Covered)
+- [x] 68-language polyglot detector & 170 CWE-tagged cross-OS loophole rules + `KOR-FUT-001..006` (Quantum HNDL, Trojan Source, MCP poisoning, timing leaks, slopsquatting, prototype pollution)
 - [x] Bounded 500-iteration feature verification loop (`korus features --target 500`) & `korus fmt` / `doc` / `bench` / `doctor`
-- [x] Pure-Rust `Crypto`, `Base64`, `Token` (HS256), `Vault`, `Egress`, `Schema`, `Guard`, `Canary`, `Quorum`, `Sanitize`, `Entropy`, `Lease`, `Quarantine`, `RedTeam`, `RateLimit`, `Lock`, `Budget`, `Diff`, `Json`, `Polyglot`, `Matrix`
-- [ ] Expand from 330 implemented features to 500 across native LLVM/C codegen, LSP, package manager, and deep AST-level polyglot dataflow rules (170 slots open)
+- [x] Post-Quantum `PqSig` (WOTS-SHA256) + `HKDF`, `Defense` (MCP rug-pull pin), `Nonce`, `Anomaly`, `Crypto`, `Base64`, `Token`, `Vault`, `Egress`, `Schema`, `Guard`, `Canary`, `Quorum`, `Sanitize`, `Entropy`, `Lease`, `Quarantine`, `RedTeam`
+- [ ] Expand from 342 implemented features to 500 across native LLVM/C codegen, LSP, package manager, OS kernel sandboxing (seccomp/Landlock), and deep AST dataflow graphs (158 slots open)

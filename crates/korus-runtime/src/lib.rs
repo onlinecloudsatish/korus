@@ -240,6 +240,8 @@ pub struct SharedEngine {
     pub quarantined_agents: Mutex<HashMap<usize, String>>,
     pub vault_store: Mutex<HashMap<String, (String, String)>>,
     pub allowed_hosts: Mutex<std::collections::HashSet<String>>,
+    pub tool_pins: Mutex<HashMap<String, String>>,
+    pub used_nonces: Mutex<std::collections::HashSet<String>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -268,6 +270,8 @@ impl SharedEngine {
             quarantined_agents: Mutex::new(HashMap::new()),
             vault_store: Mutex::new(HashMap::new()),
             allowed_hosts: Mutex::new(std::collections::HashSet::new()),
+            tool_pins: Mutex::new(HashMap::new()),
+            used_nonces: Mutex::new(std::collections::HashSet::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -2580,6 +2584,101 @@ impl Vm {
                     _ => i64::MAX,
                 };
                 Ok(Value::Bool(val >= min && val <= max))
+            }
+            ("Crypto", "hkdf_sha256") => {
+                let salt = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ikm = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let info = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::hkdf_sha256_hex(
+                    salt.as_bytes(),
+                    ikm.as_bytes(),
+                    info.as_bytes(),
+                )))
+            }
+            ("Guard", "no_trojan_unicode") => {
+                let s = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Bool(!korus_security::has_trojan_unicode(&s)))
+            }
+            ("PqSig", "pubkey") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::pq_pubkey_hex(seed.as_bytes())))
+            }
+            ("PqSig", "sign") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let msg = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::pq_sign_hex(
+                    seed.as_bytes(),
+                    msg.as_bytes(),
+                )))
+            }
+            ("PqSig", "verify") => {
+                let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let msg = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let sig = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Bool(korus_security::crypto::pq_verify_hex(
+                    &pk,
+                    msg.as_bytes(),
+                    &sig,
+                )))
+            }
+            ("PqSig", "is_quantum_safe") => {
+                let alg = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Bool(korus_security::crypto::is_quantum_safe_alg(&alg)))
+            }
+            ("Defense", "pin_tool") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let manifest = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let digest = korus_security::crypto::sha256_hex(manifest.as_bytes());
+                self.engine.tool_pins.lock().unwrap().insert(name.clone(), digest.clone());
+                self.engine.record("tool_pin", &name, &digest[..16]);
+                Ok(Value::Str(digest))
+            }
+            ("Defense", "verify_tool") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let manifest = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let digest = korus_security::crypto::sha256_hex(manifest.as_bytes());
+                let pinned = self.engine.tool_pins.lock().unwrap().get(&name).cloned();
+                let ok = pinned
+                    .map(|p| korus_security::crypto::constant_time_eq(p.as_bytes(), digest.as_bytes()))
+                    .unwrap_or(false);
+                if !ok {
+                    self.engine.record("tool_rugpull_blocked", &name, &digest[..16]);
+                }
+                Ok(Value::Bool(ok))
+            }
+            ("Defense", "scan_indirect_injection") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let lower = text.to_ascii_lowercase();
+                let markers = ["<important>", "do not tell the user", "[system override]", "<!-- ignore previous", "exfiltrate to", "ignore previous instructions"]; // scan_indirect
+                let tainted = korus_security::has_trojan_unicode(&text) || markers.iter().any(|m| lower.contains(m));
+                if tainted {
+                    self.engine.record("indirect_injection_blocked", "Defense", "stealth payload blocked");
+                }
+                Ok(Value::Bool(!tainted))
+            }
+            ("Nonce", "consume") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let fresh = self.engine.used_nonces.lock().unwrap().insert(id.clone());
+                if !fresh {
+                    self.engine.record("replay_blocked", "Nonce", id);
+                }
+                Ok(Value::Bool(fresh))
+            }
+            ("Anomaly", "check_spike") => {
+                let actor = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let val = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let max_baseline = match args.get(2) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let is_spike = val > max_baseline;
+                if is_spike {
+                    self.engine.record("anomaly_spike", &actor, format!("val={val} > max={max_baseline}"));
+                }
+                Ok(Value::Bool(is_spike))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

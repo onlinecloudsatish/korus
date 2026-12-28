@@ -94,6 +94,12 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F072", "Tooling", "AST-Driven Markdown Security & API Doc Generator (`korus doc`)"),
     ("KOR-F073", "Tooling", "VM Bytecode & Execution Throughput Micro-Bencher (`korus bench`)"),
     ("KOR-F074", "Tooling", "Built-in Crypto, Language & Loop Health Diagnostic (`korus doctor`)"),
+    ("KOR-F075", "Security", "Post-Quantum WOTS-SHA256 Hash-Based Signatures (`PqSig.pubkey`/`sign`/`verify`)"),
+    ("KOR-F076", "Security", "RFC 5869 HKDF-SHA256 Key Rotation & Quantum-Safe Agility (`Crypto.hkdf_sha256`/`PqSig.is_quantum_safe`)"),
+    ("KOR-F077", "Security", "Unicode Trojan Source BiDi & Zero-Width Filter (`Guard.no_trojan_unicode`)"),
+    ("KOR-F078", "Security", "MCP Tool Manifest Cryptographic Pinning (`Defense.pin_tool`/`verify_tool`) & Indirect Prompt Defense"),
+    ("KOR-F079", "Security", "Single-Use Replay-Attack Blocker (`Nonce.consume`)"),
+    ("KOR-F080", "Orchestration", "Zero-Day Behavioral Spike Detector (`Anomaly.check_spike`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -115,6 +121,12 @@ const CORE_AUDIT_RULES: &[(&str, &str)] = &[
     ("KOR-SUP-001", "Supply-chain unpinned dependency & floating :latest detector"),
     ("KOR-CRY-001", "Disabled TLS verification & weak cryptographic primitive detector"),
     ("KOR-RACE-001", "Time-of-check to time-of-use (TOCTOU) file race detector"),
+    ("KOR-FUT-001", "Quantum Harvest-Now-Decrypt-Later (RSA/ECDSA/DH) exposure detector"),
+    ("KOR-FUT-002", "Unicode Trojan Source invisible BiDi / zero-width stealth detector"),
+    ("KOR-FUT-003", "Indirect AI prompt / MCP tool-manifest stealth poisoning detector"),
+    ("KOR-FUT-004", "Non-constant-time HMAC/signature comparison timing side-channel detector"),
+    ("KOR-FUT-005", "Dependency confusion / AI package slopsquatting registry detector"),
+    ("KOR-FUT-006", "Prototype pollution & dynamic object-graph hijack detector"),
 ];
 
 pub fn collect_all_features() -> Vec<FeatureItem> {
@@ -192,7 +204,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert!(report.implemented_count >= 325);
+        assert!(report.implemented_count >= 340);
         assert_eq!(report.implemented_count + report.uncovered_slots, 500);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 68);
     }

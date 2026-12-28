@@ -763,6 +763,10 @@ impl Checker {
                         | "Vault"
                         | "Egress"
                         | "Schema"
+                        | "PqSig"
+                        | "Defense"
+                        | "Nonce"
+                        | "Anomaly"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1191,6 +1195,7 @@ impl Checker {
             ("Tape", "choice") => Type::Any,
             ("Crypto", "sha256")
             | ("Crypto", "hmac_sha256")
+            | ("Crypto", "hkdf_sha256")
             | ("Crypto", "merkle_root")
             | ("Crypto", "uuid_v4_from_seed") => Type::Str,
             ("Crypto", "constant_time_eq") => Type::Bool,
@@ -1208,7 +1213,8 @@ impl Checker {
             ("Guard", "is_email")
             | ("Guard", "is_uuid")
             | ("Guard", "no_sqli")
-            | ("Guard", "no_cmdi") => Type::Bool,
+            | ("Guard", "no_cmdi")
+            | ("Guard", "no_trojan_unicode") => Type::Bool,
             ("Canary", "plant") => Type::Str,
             ("Canary", "check_leak") => Type::Bool,
             ("Quorum", "majority") => Type::Str,
@@ -1232,6 +1238,12 @@ impl Checker {
             ("Egress", "allow_host") => Type::Unit,
             ("Egress", "check_url") => Type::Bool,
             ("Schema", "require_keys") | ("Schema", "in_range") => Type::Bool,
+            ("PqSig", "pubkey") | ("PqSig", "sign") => Type::Str,
+            ("PqSig", "verify") | ("PqSig", "is_quantum_safe") => Type::Bool,
+            ("Defense", "pin_tool") => Type::Str,
+            ("Defense", "verify_tool") | ("Defense", "scan_indirect_injection") => Type::Bool,
+            ("Nonce", "consume") => Type::Bool,
+            ("Anomaly", "check_spike") => Type::Bool,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

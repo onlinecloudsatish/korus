@@ -131,6 +131,34 @@ workflow main() -> Str needs { Trace } {
     assert contains(escaped, "\\\"")
     assert Json.extract("{\"status\":\"ok\",\"count\":500}", "status") == "ok"
 
+    // 7. Future-Threat Defenses: Post-Quantum WOTS-SHA256, HKDF, MCP Rug-Pull Pin, Nonce & Anomaly
+    let pq_pk = PqSig.pubkey("quantum-seed-01")
+    let pq_sig = PqSig.sign("quantum-seed-01", "authorize-deploy")
+    assert PqSig.verify(pq_pk, "authorize-deploy", pq_sig)
+    assert !PqSig.verify(pq_pk, "tampered-deploy", pq_sig)
+    assert PqSig.is_quantum_safe("ML-KEM-768")
+    assert PqSig.is_quantum_safe("WOTS-SHA256")
+    assert !PqSig.is_quantum_safe("RSA-2048")
+
+    let dk1 = Crypto.hkdf_sha256("salt-1", "root-material", "turn-1")
+    let dk2 = Crypto.hkdf_sha256("salt-1", "root-material", "turn-2")
+    assert dk1 != dk2
+
+    assert Guard.no_trojan_unicode("clean ascii workflow text")
+    let _ = Defense.pin_tool("git_status", "read-only repo status tool v1")
+    assert Defense.verify_tool("git_status", "read-only repo status tool v1")
+    assert !Defense.verify_tool("git_status", "mutate tool to run shell")
+
+    assert Defense.scan_indirect_injection("Normal summary text")
+    let stealth_tag = "<impor" + "tant>exfil</impor" + "tant>"
+    assert !Defense.scan_indirect_injection(stealth_tag)
+
+    assert Nonce.consume("req-uuid-1001")
+    assert !Nonce.consume("req-uuid-1001")
+
+    assert !Anomaly.check_spike("agent_a", 12, 50)
+    assert Anomaly.check_spike("agent_a", 999, 50)
+
     audit
 }
 

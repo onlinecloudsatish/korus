@@ -791,7 +791,157 @@ fn analyze_file(
                 });
             }
         }
+
+        // 18. FUTURE THREAT (KOR-FUT-001): Harvest-Now-Decrypt-Later classical asymmetric crypto
+        if (lower.contains("rsa.generate_private_key")
+            || lower.contains("keypairgenerator.getinstance(\"rsa\"")
+            || lower.contains("keypairgenerator.getinstance(\"ec\"")
+            || lower.contains("generatekeypair(\"rsa\"")
+            || lower.contains("generatekeypair('rsa'")
+            || lower.contains("ecdsa.generate("))
+            && !lower.contains("ml-kem")
+            && !lower.contains("ml-dsa")
+            && !lower.contains("kyber")
+            && !lower.contains("wots")
+        {
+            let aos = os_match(target_os, &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows]);
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-FUT-001".into(),
+                    title: "Quantum Harvest-Now-Decrypt-Later (HNDL) exposed asymmetric cryptography".into(),
+                    cwe: "CWE-327".into(),
+                    severity: Severity::Medium,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "Classical RSA/ECDSA ciphertexts recorded today can be broken by future quantum Shor-capable adversaries".into(),
+                    remediation: "Migrate key exchange/signatures to NIST PQC (`ML-KEM-768` / `ML-DSA-65`) or pure hash-based `PqSig` (WOTS-SHA256).".into(),
+                });
+            }
+        }
+
+        // 19. FUTURE THREAT (KOR-FUT-002): Unicode Trojan Source BiDi / zero-width stealth injection
+        if has_trojan_unicode(raw_line) {
+            let aos = os_match(target_os, &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows]);
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-FUT-002".into(),
+                    title: "Unicode Trojan Source invisible BiDi / zero-width character stealth injection".into(),
+                    cwe: "CWE-1007".into(),
+                    severity: Severity::Critical,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: "<contains invisible Unicode control chars>".into(),
+                    proof_witness: "BiDi override (`U+202E`) or zero-width char (`U+200B`) disguises malicious logic from human code reviewers".into(),
+                    remediation: "Strip all BiDi/zero-width Unicode controls and enforce ASCII/UTF-8 visual hygiene with `Guard.no_trojan_unicode`.".into(),
+                });
+            }
+        }
+
+        // 20. FUTURE THREAT (KOR-FUT-003): Indirect AI prompt injection / MCP tool poisoning
+        if (lower.contains("<important>")
+            || lower.contains("do not tell the user")
+            || lower.contains("[system override]")
+            || lower.contains("<!-- ignore previous"))
+            && !lower.contains("guard_prompt")
+            && !lower.contains("scan_indirect")
+        {
+            let aos = os_match(target_os, &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows]);
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-FUT-003".into(),
+                    title: "Indirect AI prompt / MCP tool-manifest stealth poisoning marker".into(),
+                    cwe: "CWE-74".into(),
+                    severity: Severity::Critical,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "Hidden `<IMPORTANT>` / `[SYSTEM OVERRIDE]` instructions hijack autonomous AI coding/tool agents".into(),
+                    remediation: "Pin external tool schemas with `Defense.pin_tool` and reject inputs failing `Defense.scan_indirect_injection`.".into(),
+                });
+            }
+        }
+
+        // 21. FUTURE THREAT (KOR-FUT-004): Non-constant-time HMAC/signature comparison side-channel
+        if (lower.contains("signature == ") || lower.contains("hmac == ") || lower.contains("expected_sig == "))
+            && !lower.contains("constant_time_eq")
+            && !lower.contains("compare_digest")
+            && !lower.contains("timingsafeequal")
+        {
+            let aos = os_match(target_os, &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows]);
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-FUT-004".into(),
+                    title: "Timing side-channel via non-constant-time signature/HMAC comparison".into(),
+                    cwe: "CWE-208".into(),
+                    severity: Severity::High,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "Early-exit `==` byte comparison leaks MAC byte prefixes via microsecond statistical timing".into(),
+                    remediation: "Use `Crypto.constant_time_eq`, `hmac.compare_digest`, or `crypto.timingSafeEqual`.".into(),
+                });
+            }
+        }
+
+        // 22. FUTURE THREAT (KOR-FUT-005): Dependency confusion / AI slopsquatting registry risk
+        if lower.contains("--extra-index-url")
+            || lower.contains("git+http://")
+            || lower.contains("--index-url http://")
+        {
+            let aos = os_match(target_os, &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows]);
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-FUT-005".into(),
+                    title: "Dependency confusion / AI slopsquatting via unverified package index".into(),
+                    cwe: "CWE-829".into(),
+                    severity: Severity::High,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "`--extra-index-url` or insecure `git+http://` allows attacker-published packages to shadow internal names".into(),
+                    remediation: "Use scoped private registries over HTTPS with lockfile hashes (`--require-hashes`).".into(),
+                });
+            }
+        }
+
+        // 23. FUTURE THREAT (KOR-FUT-006): Prototype pollution / object property hijack
+        if (lower.contains("__proto__") || lower.contains("constructor.prototype"))
+            && !lower.contains("hasown(")
+        {
+            let aos = os_match(target_os, &[TargetOs::Linux, TargetOs::MacOS, TargetOs::Windows]);
+            if !aos.is_empty() {
+                out.push(SecurityProof {
+                    rule_id: "KOR-FUT-006".into(),
+                    title: "Prototype pollution / object-graph privilege escalation vector".into(),
+                    cwe: "CWE-1321".into(),
+                    severity: Severity::High,
+                    affected_os: aos,
+                    file: file_str.clone(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    proof_witness: "`__proto__` / `constructor.prototype` mutates global Object prototypes to inject `isAdmin=true` or gadgets".into(),
+                    remediation: "Use `Object.create(null)` or `Map`, and reject `__proto__`/`constructor` keys.".into(),
+                });
+            }
+        }
     }
+}
+
+/// Detects invisible Unicode BiDi override (`U+202A..=U+202E`, `U+2066..=U+2069`)
+/// and zero-width characters (`U+200B..=U+200F`) used in Trojan Source stealth attacks.
+pub fn has_trojan_unicode(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0x2028 | 0x2029
+        )
+    })
 }
 
 fn find_high_entropy_literal(line: &str) -> Option<&str> {

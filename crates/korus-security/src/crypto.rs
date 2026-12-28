@@ -257,6 +257,154 @@ pub fn base64_decode_bytes(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// RFC 5869 HKDF-SHA256 extract + 32-byte expand for frequent ephemeral session key derivation.
+pub fn hkdf_sha256_hex(salt: &[u8], ikm: &[u8], info: &[u8]) -> String {
+    let prk = hmac_sha256_bytes(salt, ikm);
+    let mut msg = Vec::with_capacity(info.len() + 1);
+    msg.extend_from_slice(info);
+    msg.push(0x01);
+    let okm = hmac_sha256_bytes(&prk, &msg);
+    let mut s = String::with_capacity(64);
+    for b in okm {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Classifies whether a cryptographic algorithm resists Harvest-Now-Decrypt-Later quantum attacks.
+pub fn is_quantum_safe_alg(alg: &str) -> bool {
+    let a = alg.to_ascii_uppercase();
+    matches!(
+        a.as_str(),
+        "ML-KEM"
+            | "ML-KEM-768"
+            | "ML-KEM-1024"
+            | "KYBER"
+            | "ML-DSA"
+            | "ML-DSA-65"
+            | "DILITHIUM"
+            | "SLH-DSA"
+            | "SPHINCS+"
+            | "XMSS"
+            | "LMS"
+            | "WOTS-SHA256"
+            | "LAMPORT-SHA256"
+            | "AES-256-GCM"
+            | "CHACHA20-POLY1305"
+            | "SHA-256"
+            | "SHA-384"
+            | "SHA-512"
+            | "SHA3-256"
+    )
+}
+
+fn wots_chain(start: &[u8; 32], steps: u8) -> [u8; 32] {
+    let mut cur = *start;
+    for _ in 0..steps {
+        cur = sha256_bytes(&cur);
+    }
+    cur
+}
+
+fn wots_nibbles_with_checksum(msg: &[u8]) -> [u8; 67] {
+    let digest = sha256_bytes(msg);
+    let mut out = [0u8; 67];
+    let mut csum: u16 = 0;
+    for i in 0..32 {
+        let hi = (digest[i] >> 4) & 0x0f;
+        let lo = digest[i] & 0x0f;
+        out[i * 2] = hi;
+        out[i * 2 + 1] = lo;
+        csum += (15 - hi as u16) + (15 - lo as u16);
+    }
+    out[64] = ((csum >> 8) & 0x0f) as u8;
+    out[65] = ((csum >> 4) & 0x0f) as u8;
+    out[66] = (csum & 0x0f) as u8;
+    out
+}
+
+fn encode_hashes_hex(hashes: &[[u8; 32]]) -> String {
+    let mut s = String::with_capacity(hashes.len() * 64);
+    for h in hashes {
+        for b in h {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+        }
+    }
+    s
+}
+
+fn decode_hashes_hex(hex: &str, expected_count: usize) -> Option<Vec<[u8; 32]>> {
+    if hex.len() != expected_count * 64 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(expected_count);
+    for i in 0..expected_count {
+        let mut h = [0u8; 32];
+        for j in 0..32 {
+            let idx = (i * 32 + j) * 2;
+            let hi = (bytes[idx] as char).to_digit(16)? as u8;
+            let lo = (bytes[idx + 1] as char).to_digit(16)? as u8;
+            h[j] = (hi << 4) | lo;
+        }
+        out.push(h);
+    }
+    Some(out)
+}
+
+/// Derives a Post-Quantum Winternitz One-Time Signature (WOTS-SHA256) public key from `seed`.
+pub fn pq_pubkey_hex(seed: &[u8]) -> String {
+    let mut pk = Vec::with_capacity(67);
+    for i in 0..67u8 {
+        let mut input = Vec::with_capacity(seed.len() + 8);
+        input.extend_from_slice(b"wots:");
+        input.extend_from_slice(seed);
+        input.push(b':');
+        input.push(i);
+        let sk = sha256_bytes(&input);
+        pk.push(wots_chain(&sk, 15));
+    }
+    encode_hashes_hex(&pk)
+}
+
+/// Signs `msg` using a Post-Quantum WOTS-SHA256 key derived from `seed`.
+pub fn pq_sign_hex(seed: &[u8], msg: &[u8]) -> String {
+    let nibs = wots_nibbles_with_checksum(msg);
+    let mut sig = Vec::with_capacity(67);
+    for (i, &d) in nibs.iter().enumerate() {
+        let mut input = Vec::with_capacity(seed.len() + 8);
+        input.extend_from_slice(b"wots:");
+        input.extend_from_slice(seed);
+        input.push(b':');
+        input.push(i as u8);
+        let sk = sha256_bytes(&input);
+        sig.push(wots_chain(&sk, d));
+    }
+    encode_hashes_hex(&sig)
+}
+
+/// Verifies a Post-Quantum WOTS-SHA256 signature against `pubkey_hex` and `msg`.
+pub fn pq_verify_hex(pubkey_hex: &str, msg: &[u8], sig_hex: &str) -> bool {
+    let Some(pk) = decode_hashes_hex(pubkey_hex, 67) else {
+        return false;
+    };
+    let Some(sig) = decode_hashes_hex(sig_hex, 67) else {
+        return false;
+    };
+    let nibs = wots_nibbles_with_checksum(msg);
+    let mut diff = 0u8;
+    for i in 0..67 {
+        let rem = 15 - nibs[i];
+        let recovered = wots_chain(&sig[i], rem);
+        for j in 0..32 {
+            diff |= recovered[j] ^ pk[i][j];
+        }
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +470,25 @@ mod tests {
         assert!(!url_enc.contains('='));
         assert_eq!(base64_decode_bytes(&enc).unwrap(), raw);
         assert_eq!(base64_decode_bytes(&url_enc).unwrap(), raw);
+    }
+
+    #[test]
+    fn post_quantum_wots_signs_verifies_and_rejects_forgery() {
+        let pk = pq_pubkey_hex(b"pq-seed-alpha");
+        let sig = pq_sign_hex(b"pq-seed-alpha", b"transfer 100 credits");
+        assert!(pq_verify_hex(&pk, b"transfer 100 credits", &sig));
+        assert!(!pq_verify_hex(&pk, b"transfer 999 credits", &sig));
+        let pk_other = pq_pubkey_hex(b"pq-seed-beta");
+        assert!(!pq_verify_hex(&pk_other, b"transfer 100 credits", &sig));
+
+        assert!(is_quantum_safe_alg("ML-KEM-768"));
+        assert!(is_quantum_safe_alg("WOTS-SHA256"));
+        assert!(!is_quantum_safe_alg("RSA-2048"));
+        assert!(!is_quantum_safe_alg("ECDSA-P256"));
+
+        let k1 = hkdf_sha256_hex(b"salt", b"ikm", b"session-1");
+        let k2 = hkdf_sha256_hex(b"salt", b"ikm", b"session-2");
+        assert_ne!(k1, k2);
+        assert_eq!(k1.len(), 64);
     }
 }

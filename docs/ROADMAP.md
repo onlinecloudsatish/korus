@@ -6,28 +6,28 @@
 - [x] Live line/crate/test tracker script (`scripts/track.sh`)
 
 ## Milestone 1: Front-End (Lexer, AST, Parser)
-- [ ] Span-tracked lexer with string interpolation
-- [ ] Full AST for functions, structs, enums, protocols, agents, workflows, tests
-- [ ] Recoverable recursive-descent + Pratt parser
+- [x] Span-tracked lexer with string interpolation
+- [x] Full AST for functions, structs, enums, protocols, agents, workflows, tests
+- [x] Recoverable recursive-descent + Pratt parser
 
 ## Milestone 2: Static Semantics & Verification
-- [ ] Scope & type checker (`Int`, `Float`, `Bool`, `Str`, `List`, `Map`, `Agent<T>`)
-- [ ] Refinement type bounds (`type X = Int where ...`)
-- [ ] Algebraic capability/effect checker (`needs` / `provide`)
-- [ ] Protocol & budget guardrail validation
+- [x] Scope & type checker (`Int`, `Float`, `Bool`, `Str`, `List`, `Map`, `Agent<T>`)
+- [x] Refinement type bounds (`type X = Int where ...`)
+- [x] Algebraic capability/effect checker (`needs` / `provide`)
+- [x] Protocol & budget guardrail validation
 
 ## Milestone 3: Bytecode Compiler & VM
-- [ ] Stack-based bytecode instruction set & constant pool
-- [ ] Compiler lowering for expressions, closures/functions, match, loops, effects
-- [ ] Disassembler (`korus disasm`)
+- [x] Stack-based bytecode instruction set & constant pool
+- [x] Compiler lowering for expressions, closures/functions, match, loops, effects
+- [x] Disassembler (`korus disasm`)
 
 ## Milestone 4: Agent Runtime & Effect Providers
-- [ ] Multi-agent actor registry & cooperative parallel/race scheduler
-- [ ] Deterministic `Llm.Scripted`, `Llm.Echo`, `Fs.Memory`, `Clock.Fixed`
-- [ ] Causal Trace Ledger (`--trace`)
-- [ ] Live HTTP LLM bridge provider (`Llm.Http`)
+- [x] Multi-agent actor registry & cooperative parallel/race scheduler
+- [x] Deterministic `Llm.Scripted`, `Llm.Echo`, `Fs.Memory`, `Clock.Fixed`
+- [x] Causal Trace Ledger (`--trace`)
+- [x] Live HTTP LLM bridge provider (`Llm.Http`)
 
 ## Milestone 5: CLI, REPL, Examples & End-to-End Suite
-- [ ] `korus new`, `check`, `run`, `test`, `disasm`, `repl`, `stats`
-- [ ] End-to-end orchestration examples & automated test suite
+- [x] `korus new`, `check`, `run`, `test`, `disasm`, `repl`, `stats`
+- [x] End-to-end orchestration examples & automated test suite
 - [ ] Scale path toward 100k -> 1M+ LOC (stdlib, package registry, native LLVM/C backend, LSP, property fuzzer)

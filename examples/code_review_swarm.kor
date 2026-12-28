@@ -1,0 +1,106 @@
+struct Report {
+    plan: Str,
+    code: Str,
+    review: Str,
+    timestamp: Int
+}
+
+enum Verdict {
+    Approved(Str),
+    Rejected(Str)
+}
+
+protocol SwarmFlow {
+    Planner -> Coder : Str
+    Coder -> Reviewer : Str
+}
+
+agent Planner {
+    model: "deterministic"
+    needs { Llm }
+    allows { max_turns: 3, max_tokens: 1024 }
+    system: "Produce concise architectural steps."
+}
+
+agent Coder {
+    model: "deterministic"
+    needs { Llm }
+    allows { max_turns: 3, max_tokens: 2048 }
+    system: "Implement clean, tested code."
+}
+
+agent Reviewer {
+    model: "deterministic"
+    needs { Llm }
+    allows { max_turns: 3, max_tokens: 1024 }
+    system: "Review code for safety and correctness."
+}
+
+fn classify_review(text: Str) -> Verdict {
+    if contains(text, "REJECTED") {
+        Verdict::Rejected(text)
+    } else {
+        Verdict::Approved(text)
+    }
+}
+
+workflow run_swarm(goal: Str) -> Report needs { Llm, Fs, Clock, Trace } {
+    Trace.emit("swarm_begin", goal)
+
+    let planner = spawn Planner
+    let coder = spawn Coder
+    let reviewer = spawn Reviewer
+
+    let plan = ask planner <- "plan: ${goal}"
+    let impl_and_check = parallel {
+        code: ask coder <- "implement: ${plan}",
+        audit: ask reviewer <- "review plan: ${plan}"
+    }
+
+    let code = impl_and_check["code"]
+    let verdict = classify_review(impl_and_check["audit"])
+    let summary = match verdict {
+        Verdict::Approved(msg) => "OK: ${msg}",
+        Verdict::Rejected(reason) => "FAIL: ${reason}"
+    }
+
+    let ts = Clock.now()
+    Fs.write("/artifacts/report.txt", "goal=${goal}\ncode=${code}\nreview=${summary}\nts=${ts}")
+
+    Report {
+        plan: plan,
+        code: code,
+        review: summary,
+        timestamp: ts
+    }
+}
+
+fn main() -> Str needs { Llm, Fs, Clock, Trace } {
+    provide {
+        Fs: Fs.Memory(),
+        Clock: Clock.Fixed(20261228)
+    } {
+        let rep = run_swarm("build agent VM")
+        let saved = Fs.read("/artifacts/report.txt")
+        println(saved)
+        rep.review
+    }
+}
+
+test "end-to-end deterministic swarm orchestration" {
+    provide {
+        Llm: Llm.RuleBased(),
+        Fs: Fs.Memory(),
+        Clock: Clock.Fixed(42),
+        Trace: Trace.Ledger()
+    } {
+        let rep = run_swarm("vm")
+        assert contains(rep.plan, "PLAN:")
+        assert contains(rep.code, "[Coder]")
+        assert contains(rep.review, "OK: [Reviewer] APPROVED:")
+        assert rep.timestamp == 42
+        assert Fs.exists("/artifacts/report.txt")
+        let content = Fs.read("/artifacts/report.txt")
+        assert contains(content, "ts=42")
+    }
+}

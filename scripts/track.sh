@@ -32,7 +32,9 @@ for crate in crates/*; do
   [ -d "$crate" ] && count_dir "$(basename "$crate")" "$crate/src" "rs"
 done
 count_dir "examples (.kor)" "examples" "kor"
-count_dir "e2e tests (.rs/.kor)" "tests" "*"
+e2e_files=$(find crates -path "*/tests/*.rs" | wc -l | tr -d ' ')
+e2e_lines=$(find crates -path "*/tests/*.rs" -print0 | xargs -0 cat 2>/dev/null | wc -l | tr -d ' ')
+printf "%-25s %10s %10s\n" "e2e tests (.rs)" "$e2e_files" "$e2e_lines"
 count_dir "docs (.md)" "docs" "md"
 
 total_rs=$(find crates tests -type f -name "*.rs" 2>/dev/null | xargs -r cat | wc -l | tr -d ' ')

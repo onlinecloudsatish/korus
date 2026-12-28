@@ -1,0 +1,28 @@
+type Confidence = Int where self >= 0 && self <= 100
+
+agent Greeter {
+    model: "rule-based"
+    needs { Llm }
+    allows { max_turns: 4 }
+    system: "Greet users and verify task goals."
+}
+
+workflow greet_and_score(goal: Str) -> Str needs { Llm } {
+    let score: Confidence = 95
+    let g = spawn Greeter
+    let reply = ask g <- goal
+    "${reply} (confidence=${score}%)"
+}
+
+fn main() -> Str needs { Llm } {
+    let out = greet_and_score("plan Korus compiler")
+    println(out)
+    out
+}
+
+test "hello agent with scripted provider" {
+    provide { Llm: Llm.Scripted(["Ready to build Korus"]) } {
+        let res = greet_and_score("build language")
+        assert res == "Ready to build Korus (confidence=95%)"
+    }
+}

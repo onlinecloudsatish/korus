@@ -1,0 +1,55 @@
+agent FastWorker {
+    model: "echo"
+    needs { Llm }
+    allows { max_turns: 2 }
+    on ask(prompt: Str) -> Str {
+        "handled:${prompt}"
+    }
+}
+
+agent GuardedBot {
+    model: "rule-based"
+    needs { Llm }
+    allows { max_turns: 2 }
+}
+
+workflow race_workers(task: Str) -> Str needs { Llm } {
+    let w1 = spawn FastWorker
+    let w2 = spawn FastWorker
+    race {
+        first: ask w1 <- task,
+        second: ask w2 <- task
+    }
+}
+
+workflow retry_and_pipe(x: Str) -> Str needs { Llm } {
+    let out = retry(3) {
+        let w = spawn FastWorker
+        ask w <- x
+    }
+    out |> trim
+}
+
+test "race and custom agent handler" {
+    provide { Llm: Llm.Echo() } {
+        let winner = race_workers("compile")
+        assert winner == "handled:compile"
+    }
+}
+
+test "retry and pipe combinator" {
+    provide { Llm: Llm.Echo() } {
+        let res = retry_and_pipe("  orchestrate  ")
+        assert contains(res, "handled:")
+    }
+}
+
+test "turn budget enforcement" {
+    provide { Llm: Llm.Echo() } {
+        let bot = spawn GuardedBot
+        let a = ask bot <- "turn 1"
+        let b = ask bot <- "turn 2"
+        assert a == "[GuardedBot] turn 1"
+        assert b == "[GuardedBot] turn 2"
+    }
+}

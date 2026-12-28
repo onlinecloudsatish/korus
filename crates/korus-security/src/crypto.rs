@@ -114,6 +114,51 @@ pub fn shannon_entropy(s: &str) -> f64 {
     entropy
 }
 
+/// Pure-Rust RFC 2104 HMAC-SHA256
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let h = sha256_bytes(key);
+        key_block[..32].copy_from_slice(&h);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(message);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    let digest = sha256_bytes(&outer);
+
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Constant-time byte slice comparison to prevent timing side-channel attacks.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +179,22 @@ mod tests {
     fn entropy_distinguishes_low_and_high_randomness() {
         assert!(shannon_entropy("aaaaaaaaaaaa") < 0.1);
         assert!(shannon_entropy("9fK#2xQ!7vL@8zP$4mN&1bR") > 4.0);
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vector() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            mac,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_handles_match_mismatch_and_lengths() {
+        assert!(constant_time_eq(b"korus-token-123", b"korus-token-123"));
+        assert!(!constant_time_eq(b"korus-token-123", b"korus-token-124"));
+        assert!(!constant_time_eq(b"short", b"much-longer"));
     }
 }

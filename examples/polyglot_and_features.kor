@@ -1,0 +1,74 @@
+// Demonstrates Korus 500-feature bounded loop verification, polyglot detection,
+// HMAC-SHA256 signing, constant-time equality, rate limits, locks, budgets, and diffing.
+
+fn run_bounded_500_loop() -> Int {
+    let mut count = 0
+    while count < 500 {
+        count += 1
+    }
+    count
+}
+
+workflow main() -> Str needs { Trace } {
+    // 1. Verify Korus VM while-loop stops cleanly at 500
+    let vm_iterations = run_bounded_500_loop()
+    assert vm_iterations == 500
+
+    // 2. Verify full 500-slot Rust feature coverage audit
+    let audit = Matrix.run_loop_check(500)
+    assert contains(audit, "stopped=true")
+    assert contains(audit, "iterations=500")
+
+    // 3. Polyglot language recognition across 36 languages
+    let langs = Polyglot.languages()
+    assert len(langs) >= 35
+    assert Polyglot.detect("Main.java") == "java"
+    assert Polyglot.detect("Contract.sol") == "solidity"
+    assert Polyglot.detect("deploy.tf") == "terraform"
+    assert Polyglot.detect("script.ps1") == "powershell"
+
+    // 4. Pure-Rust HMAC-SHA256 & constant-time compare
+    let mac1 = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
+    let mac2 = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
+    assert Crypto.constant_time_eq(mac1, mac2)
+    assert !Crypto.constant_time_eq(mac1, "0000")
+
+    // 5. Rate limiter, named locks, and cost budgets
+    assert RateLimit.allow("api-client", 2)
+    assert RateLimit.allow("api-client", 2)
+    assert !RateLimit.allow("api-client", 2)
+    RateLimit.reset("api-client")
+    assert RateLimit.allow("api-client", 2)
+
+    assert Lock.acquire("deploy-slot")
+    assert !Lock.acquire("deploy-slot")
+    assert Lock.release("deploy-slot")
+    assert Lock.acquire("deploy-slot")
+
+    Budget.set("cloud-run", 100)
+    assert Budget.spend("cloud-run", 40)
+    assert Budget.remaining("cloud-run") == 60
+    assert !Budget.spend("cloud-run", 80)
+
+    // 6. Diff & Json helpers
+    let delta = Diff.text("line1\nold", "line1\nnew")
+    assert contains(delta, "- old")
+    assert contains(delta, "+ new")
+
+    let escaped = Json.escape("a\"b")
+    assert contains(escaped, "\\\"")
+    let extracted = Json.extract("{\"status\":\"ok\",\"count\":500}", "status")
+    assert extracted == "ok"
+
+    audit
+}
+
+test "polyglot detection, bounded 500 loop, and runtime security primitives" {
+    let res = run_bounded_500_loop()
+    assert res == 500
+    let audit = Matrix.run_loop_check(500)
+    assert contains(audit, "stopped=true")
+    assert Polyglot.detect("app.kt") == "kotlin"
+    assert Polyglot.detect("main.rs") == "rust"
+    assert Crypto.constant_time_eq("abc", "abc")
+}

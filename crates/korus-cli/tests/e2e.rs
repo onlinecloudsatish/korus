@@ -59,7 +59,7 @@ fn e2e_cli_checks_and_tests_all_examples() {
         String::from_utf8_lossy(&test_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&test_out.stdout);
-    assert!(stdout.contains("7 passed, 0 failed"), "got:\n{stdout}");
+    assert!(stdout.contains("8 passed, 0 failed"), "got:\n{stdout}");
 }
 
 #[test]
@@ -508,4 +508,135 @@ fn e2e_inventions_contracts_consensus_protocol_tokens_and_cli_tools() {
     assert!(!view_bad.status.success());
     assert!(String::from_utf8_lossy(&view_bad.stdout).contains("TAMPER DETECTED"));
     let _ = fs::remove_file(&trace_path);
+}
+
+#[test]
+fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let root = repo_root();
+
+    // 1. Verify `korus features --target 500 --list`
+    let feat_out = Command::new(bin)
+        .args(["features", "--target", "500", "--list"])
+        .output()
+        .expect("run korus features");
+    assert!(
+        feat_out.status.success(),
+        "korus features failed:\n{}",
+        String::from_utf8_lossy(&feat_out.stderr)
+    );
+    let feat_stdout = String::from_utf8_lossy(&feat_out.stdout);
+    assert!(feat_stdout.contains("Target Feature Capacity : 500"));
+    assert!(feat_stdout.contains("Bounded While Iterations: 500"));
+    assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
+    assert!(feat_stdout.contains("KOR-F001"));
+    assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
+
+    // 2. Verify `korus languages` covers 35+ popular languages
+    let lang_out = Command::new(bin)
+        .args(["languages"])
+        .output()
+        .expect("run korus languages");
+    assert!(lang_out.status.success());
+    let lang_stdout = String::from_utf8_lossy(&lang_out.stdout);
+    for expected in [
+        "Korus",
+        "Rust",
+        "Python",
+        "JavaScript",
+        "TypeScript",
+        "Java",
+        "C#",
+        "C++",
+        "Go",
+        "PHP",
+        "Ruby",
+        "Swift",
+        "Kotlin",
+        "Dart",
+        "Solidity",
+        "PowerShell",
+        "Terraform / HCL",
+        "Dockerfile",
+        "YAML / Kubernetes",
+    ] {
+        assert!(lang_stdout.contains(expected), "missing language {expected}");
+    }
+
+    // 3. Run polyglot_and_features.kor
+    let poly_kor = root.join("examples/polyglot_and_features.kor");
+    let run_out = Command::new(bin)
+        .args(["run", poly_kor.to_str().unwrap()])
+        .output()
+        .expect("run polyglot_and_features.kor");
+    assert!(
+        run_out.status.success(),
+        "polyglot_and_features.kor failed:\n{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(run_stdout.contains("stopped=true iterations=500"));
+
+    // 4. Polyglot vulnerability scan across popular ecosystems
+    let scan_dir = std::env::temp_dir().join("korus_e2e_polyglot_scan");
+    let proof_path = std::env::temp_dir().join("korus_e2e_polyglot_proof.json");
+    let _ = fs::remove_dir_all(&scan_dir);
+    let _ = fs::remove_file(&proof_path);
+    fs::create_dir_all(&scan_dir).unwrap();
+
+    fs::write(scan_dir.join("Vuln.java"), "ObjectInputStream ois = new ObjectInputStream(inp);\nRuntime.getRuntime().exec(userCmd);\n").unwrap();
+    fs::write(scan_dir.join("Vuln.cs"), "var f = new BinaryFormatter();\nProcess.Start(\"cmd.exe\", \"/c \" + arg);\n").unwrap();
+    fs::write(scan_dir.join("vuln.php"), "<?php\neval($_GET['x']);\nunserialize($_POST['d']);\n").unwrap();
+    fs::write(scan_dir.join("vuln.rb"), "Marshal.load(user_bytes)\nYAML.load(params[:cfg])\n").unwrap();
+    fs::write(scan_dir.join("Vault.swift"), "UserDefaults.standard.set(authToken, forKey: \"token\")\n").unwrap();
+    fs::write(scan_dir.join("WebView.kt"), "webView.settings.javaScriptEnabled = true\n").unwrap();
+    fs::write(scan_dir.join("Bank.sol"), "pragma solidity ^0.8.0;\ncontract Bank { function pay(address t) public { require(tx.origin == owner); t.call{value: 1}(\"\"); } }\n").unwrap();
+    fs::write(scan_dir.join("deploy.ps1"), "Invoke-Expression $userInput\n").unwrap();
+    fs::write(scan_dir.join("main.tf"), "resource \"aws_s3_bucket\" \"b\" { acl = \"public-read\"\ncidr_blocks = [\"0.0.0.0/0\"] }\n").unwrap();
+    fs::write(scan_dir.join("pod.yaml"), "spec:\n  containers:\n  - name: app\n    securityContext:\n      privileged: true\n").unwrap();
+    fs::write(scan_dir.join("query.sql"), "EXEC xp_cmdshell 'whoami';\nEXECUTE IMMEDIATE 'SELECT ' + @id;\n").unwrap();
+    fs::write(scan_dir.join("app.py"), "import pickle\npickle.loads(data)\n").unwrap();
+    fs::write(scan_dir.join("srv.go"), "exec.Command(\"sh\", \"-c\", userArg)\n").unwrap();
+    fs::write(scan_dir.join("buf.c"), "void f(char *s) { char b[8]; strcpy(b, s); }\n").unwrap();
+
+    let poly_audit = Command::new(bin)
+        .args([
+            "audit",
+            scan_dir.to_str().unwrap(),
+            "--os",
+            "all",
+            "--proof",
+            proof_path.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .expect("run polyglot audit");
+    assert!(!poly_audit.status.success(), "expected strict audit to fail on vulnerable polyglot repo");
+    let proof = fs::read_to_string(&proof_path).expect("proof json written");
+    for rule_id in [
+        "KOR-JAVA-001",
+        "KOR-JAVA-004",
+        "KOR-CS-001",
+        "KOR-CS-002",
+        "KOR-PHP-001",
+        "KOR-PHP-003",
+        "KOR-RB-001",
+        "KOR-SWIFT-004",
+        "KOR-KT-001",
+        "KOR-SOL-001",
+        "KOR-SOL-003",
+        "KOR-PS-001",
+        "KOR-TF-001",
+        "KOR-K8S-001",
+        "KOR-SQL-001",
+        "KOR-SQL-002",
+        "KOR-PY-001",
+        "KOR-GO-001",
+        "KOR-C-001",
+    ] {
+        assert!(proof.contains(rule_id), "expected rule {rule_id} in proof JSON");
+    }
+
+    let _ = fs::remove_dir_all(&scan_dir);
+    let _ = fs::remove_file(&proof_path);
 }

@@ -742,6 +742,14 @@ impl Checker {
                         | "Trust"
                         | "Circuit"
                         | "Tape"
+                        | "Crypto"
+                        | "RateLimit"
+                        | "Lock"
+                        | "Budget"
+                        | "Diff"
+                        | "Json"
+                        | "Polyglot"
+                        | "Matrix"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1168,6 +1176,19 @@ impl Checker {
             ("Tape", "int") => Type::Int,
             ("Tape", "str") => Type::Str,
             ("Tape", "choice") => Type::Any,
+            ("Crypto", "sha256") | ("Crypto", "hmac_sha256") => Type::Str,
+            ("Crypto", "constant_time_eq") => Type::Bool,
+            ("RateLimit", "allow") => Type::Bool,
+            ("RateLimit", "reset") => Type::Unit,
+            ("Lock", "acquire") | ("Lock", "release") => Type::Bool,
+            ("Budget", "set") => Type::Unit,
+            ("Budget", "spend") => Type::Bool,
+            ("Budget", "remaining") => Type::Int,
+            ("Diff", "text") => Type::Str,
+            ("Json", "escape") | ("Json", "extract") => Type::Str,
+            ("Polyglot", "detect") => Type::Str,
+            ("Polyglot", "languages") => Type::List(Box::new(Type::Str)),
+            ("Matrix", "run_loop_check") => Type::Str,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

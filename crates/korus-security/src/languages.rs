@@ -1,0 +1,72 @@
+//! Registry of 35+ popular programming, scripting, mobile, smart-contract, and infrastructure languages.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanguageSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub extensions: &'static [&'static str],
+    pub filenames: &'static [&'static str],
+    pub ecosystem: &'static str,
+}
+
+pub const SUPPORTED_LANGUAGES: &[LanguageSpec] = &[
+    LanguageSpec { id: "korus", display_name: "Korus", extensions: &["kor"], filenames: &[], ecosystem: "Agent Orchestration" },
+    LanguageSpec { id: "rust", display_name: "Rust", extensions: &["rs"], filenames: &["Cargo.toml"], ecosystem: "Systems" },
+    LanguageSpec { id: "python", display_name: "Python", extensions: &["py", "pyw"], filenames: &["requirements.txt", "pyproject.toml"], ecosystem: "Backend / AI" },
+    LanguageSpec { id: "javascript", display_name: "JavaScript", extensions: &["js", "mjs", "cjs", "jsx"], filenames: &["package.json"], ecosystem: "Web / Node.js" },
+    LanguageSpec { id: "typescript", display_name: "TypeScript", extensions: &["ts", "mts", "cts", "tsx"], filenames: &["tsconfig.json"], ecosystem: "Web / Node.js" },
+    LanguageSpec { id: "java", display_name: "Java", extensions: &["java"], filenames: &["pom.xml", "build.gradle"], ecosystem: "JVM Enterprise" },
+    LanguageSpec { id: "csharp", display_name: "C#", extensions: &["cs"], filenames: &[".csproj"], ecosystem: ".NET / Windows" },
+    LanguageSpec { id: "c", display_name: "C", extensions: &["c", "h"], filenames: &["Makefile"], ecosystem: "Systems" },
+    LanguageSpec { id: "cpp", display_name: "C++", extensions: &["cpp", "cc", "cxx", "hpp", "hh"], filenames: &["CMakeLists.txt"], ecosystem: "Systems" },
+    LanguageSpec { id: "go", display_name: "Go", extensions: &["go"], filenames: &["go.mod"], ecosystem: "Cloud / Backend" },
+    LanguageSpec { id: "php", display_name: "PHP", extensions: &["php", "phtml"], filenames: &["composer.json"], ecosystem: "Web" },
+    LanguageSpec { id: "ruby", display_name: "Ruby", extensions: &["rb", "erb"], filenames: &["Gemfile"], ecosystem: "Web / Scripting" },
+    LanguageSpec { id: "swift", display_name: "Swift", extensions: &["swift"], filenames: &["Package.swift"], ecosystem: "macOS / iOS" },
+    LanguageSpec { id: "kotlin", display_name: "Kotlin", extensions: &["kt", "kts"], filenames: &["build.gradle.kts"], ecosystem: "Android / JVM" },
+    LanguageSpec { id: "dart", display_name: "Dart", extensions: &["dart"], filenames: &["pubspec.yaml"], ecosystem: "Flutter / Mobile" },
+    LanguageSpec { id: "scala", display_name: "Scala", extensions: &["scala", "sc"], filenames: &["build.sbt"], ecosystem: "JVM / Data" },
+    LanguageSpec { id: "elixir", display_name: "Elixir", extensions: &["ex", "exs"], filenames: &["mix.exs"], ecosystem: "BEAM / Distributed" },
+    LanguageSpec { id: "erlang", display_name: "Erlang", extensions: &["erl", "hrl"], filenames: &["rebar.config"], ecosystem: "BEAM / Telecom" },
+    LanguageSpec { id: "haskell", display_name: "Haskell", extensions: &["hs", "lhs"], filenames: &["stack.yaml"], ecosystem: "Functional" },
+    LanguageSpec { id: "ocaml", display_name: "OCaml", extensions: &["ml", "mli"], filenames: &["dune-project"], ecosystem: "Functional" },
+    LanguageSpec { id: "lua", display_name: "Lua", extensions: &["lua"], filenames: &[], ecosystem: "Embedded / Scripting" },
+    LanguageSpec { id: "perl", display_name: "Perl", extensions: &["pl", "pm"], filenames: &[], ecosystem: "Scripting" },
+    LanguageSpec { id: "r", display_name: "R", extensions: &["r", "rmd"], filenames: &[], ecosystem: "Data Science" },
+    LanguageSpec { id: "julia", display_name: "Julia", extensions: &["jl"], filenames: &["Project.toml"], ecosystem: "Scientific Computing" },
+    LanguageSpec { id: "sql", display_name: "SQL", extensions: &["sql"], filenames: &[], ecosystem: "Databases" },
+    LanguageSpec { id: "bash", display_name: "Shell / Bash", extensions: &["sh", "bash", "zsh"], filenames: &[".bashrc", ".zshrc"], ecosystem: "Linux / macOS CLI" },
+    LanguageSpec { id: "powershell", display_name: "PowerShell", extensions: &["ps1", "psm1", "psd1"], filenames: &[], ecosystem: "Windows Admin" },
+    LanguageSpec { id: "batch", display_name: "Windows Batch", extensions: &["bat", "cmd"], filenames: &[], ecosystem: "Windows CLI" },
+    LanguageSpec { id: "solidity", display_name: "Solidity", extensions: &["sol"], filenames: &["hardhat.config.js"], ecosystem: "Web3 / Smart Contracts" },
+    LanguageSpec { id: "zig", display_name: "Zig", extensions: &["zig"], filenames: &["build.zig"], ecosystem: "Systems" },
+    LanguageSpec { id: "nim", display_name: "Nim", extensions: &["nim"], filenames: &[], ecosystem: "Systems" },
+    LanguageSpec { id: "objc", display_name: "Objective-C", extensions: &["m", "mm"], filenames: &[], ecosystem: "macOS / iOS" },
+    LanguageSpec { id: "terraform", display_name: "Terraform / HCL", extensions: &["tf", "tfvars", "hcl"], filenames: &[], ecosystem: "Cloud IaC" },
+    LanguageSpec { id: "docker", display_name: "Dockerfile", extensions: &["dockerfile"], filenames: &["Dockerfile", "docker-compose.yml", "docker-compose.yaml"], ecosystem: "Containers" },
+    LanguageSpec { id: "yaml_k8s", display_name: "YAML / Kubernetes / CI", extensions: &["yml", "yaml"], filenames: &[], ecosystem: "Cloud / CI" },
+    LanguageSpec { id: "config", display_name: "Config / JSON / TOML / ENV", extensions: &["json", "toml", "ini", "cfg", "conf", "env", "xml", "properties"], filenames: &[".env", ".env.local", ".env.production"], ecosystem: "Configuration" },
+];
+
+pub fn detect_language(path: &std::path::Path) -> Option<&'static LanguageSpec> {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    for spec in SUPPORTED_LANGUAGES {
+        if spec.filenames.iter().any(|f| *f == fname || (*f == ".env" && fname.starts_with(".env"))) {
+            return Some(spec);
+        }
+        if !ext.is_empty() && spec.extensions.iter().any(|e| *e == ext) {
+            return Some(spec);
+        }
+    }
+    None
+}
+
+pub fn is_supported_file(path: &std::path::Path) -> bool {
+    detect_language(path).is_some()
+}

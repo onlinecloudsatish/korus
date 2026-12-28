@@ -232,6 +232,9 @@ pub struct SharedEngine {
     pub trust_scores: Mutex<HashMap<usize, i64>>,
     pub circuits: Mutex<HashMap<String, CircuitState>>,
     pub protocol_sessions: Mutex<Vec<ProtocolSession>>,
+    pub rate_limits: Mutex<HashMap<String, i64>>,
+    pub named_locks: Mutex<std::collections::HashSet<String>>,
+    pub cost_budgets: Mutex<HashMap<String, i64>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -252,6 +255,9 @@ impl SharedEngine {
             trust_scores: Mutex::new(HashMap::new()),
             circuits: Mutex::new(HashMap::new()),
             protocol_sessions: Mutex::new(Vec::new()),
+            rate_limits: Mutex::new(HashMap::new()),
+            named_locks: Mutex::new(std::collections::HashSet::new()),
+            cost_budgets: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -1942,6 +1948,156 @@ impl Vm {
                 }
                 let idx = (splitmix64(seed) as usize) % items.len();
                 Ok(items[idx].clone())
+            }
+            ("Crypto", "sha256") => {
+                let s = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::sha256_hex(s.as_bytes())))
+            }
+            ("Crypto", "hmac_sha256") => {
+                let key = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let msg = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::hmac_sha256_hex(
+                    key.as_bytes(),
+                    msg.as_bytes(),
+                )))
+            }
+            ("Crypto", "constant_time_eq") => {
+                let a = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let b = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Bool(korus_security::crypto::constant_time_eq(
+                    a.as_bytes(),
+                    b.as_bytes(),
+                )))
+            }
+            ("RateLimit", "allow") => {
+                let key = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let max_calls = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 10,
+                };
+                let mut rl = self.engine.rate_limits.lock().unwrap();
+                let count = rl.entry(key).or_insert(0);
+                if *count >= max_calls {
+                    Ok(Value::Bool(false))
+                } else {
+                    *count += 1;
+                    Ok(Value::Bool(true))
+                }
+            }
+            ("RateLimit", "reset") => {
+                let key = args.first().map(|v| v.to_string()).unwrap_or_default();
+                self.engine.rate_limits.lock().unwrap().remove(&key);
+                Ok(Value::Unit)
+            }
+            ("Lock", "acquire") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ok = self.engine.named_locks.lock().unwrap().insert(name);
+                Ok(Value::Bool(ok))
+            }
+            ("Lock", "release") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ok = self.engine.named_locks.lock().unwrap().remove(&name);
+                Ok(Value::Bool(ok))
+            }
+            ("Budget", "set") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let cents = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                self.engine.cost_budgets.lock().unwrap().insert(name, cents);
+                Ok(Value::Unit)
+            }
+            ("Budget", "spend") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let cents = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let mut budgets = self.engine.cost_budgets.lock().unwrap();
+                let rem = budgets.entry(name).or_insert(0);
+                if *rem >= cents {
+                    *rem -= cents;
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(false))
+                }
+            }
+            ("Budget", "remaining") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let rem = *self.engine.cost_budgets.lock().unwrap().get(&name).unwrap_or(&0);
+                Ok(Value::Int(rem))
+            }
+            ("Diff", "text") => {
+                let a = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let b = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let a_lines: Vec<&str> = a.lines().collect();
+                let b_lines: Vec<&str> = b.lines().collect();
+                let mut out = String::new();
+                for l in &a_lines {
+                    if !b_lines.contains(l) {
+                        out.push_str(&format!("- {l}\n"));
+                    }
+                }
+                for l in &b_lines {
+                    if !a_lines.contains(l) {
+                        out.push_str(&format!("+ {l}\n"));
+                    }
+                }
+                Ok(Value::Str(out.trim_end().to_string()))
+            }
+            ("Json", "escape") => {
+                let s = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(escape_json(&s)))
+            }
+            ("Json", "extract") => {
+                let json = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let needle = format!("\"{key}\":");
+                let extracted = json
+                    .split(&needle)
+                    .nth(1)
+                    .map(|rest| {
+                        let t = rest.trim_start();
+                        if let Some(after_q) = t.strip_prefix('"') {
+                            after_q.split('"').next().unwrap_or("").to_string()
+                        } else {
+                            t.split(|c: char| c == ',' || c == '}' || c.is_whitespace())
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                Ok(Value::Str(extracted))
+            }
+            ("Polyglot", "detect") => {
+                let p = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let lang = korus_security::languages::detect_language(Path::new(&p))
+                    .map(|l| l.id)
+                    .unwrap_or("unknown");
+                Ok(Value::Str(lang.to_string()))
+            }
+            ("Polyglot", "languages") => {
+                let list = korus_security::languages::SUPPORTED_LANGUAGES
+                    .iter()
+                    .map(|l| Value::Str(l.id.to_string()))
+                    .collect();
+                Ok(Value::List(list))
+            }
+            ("Matrix", "run_loop_check") => {
+                let cap = match args.first() {
+                    Some(Value::Int(n)) => (*n).clamp(1, 5000) as usize,
+                    _ => 500,
+                };
+                let res = korus_security::features::verify_feature_loop(cap);
+                Ok(Value::Str(format!(
+                    "stopped={} iterations={} implemented={} target={}",
+                    res.loop_stopped_cleanly,
+                    res.loop_iterations,
+                    res.implemented_count,
+                    res.target_capacity
+                )))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

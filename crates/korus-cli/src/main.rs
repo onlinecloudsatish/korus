@@ -28,6 +28,8 @@ fn main() {
         "new" => cmd_new(&args[2..]),
         "repl" => cmd_repl(),
         "stats" => cmd_stats(&args[2..]),
+        "features" => cmd_features(&args[2..]),
+        "languages" => cmd_languages(),
         "help" | "--help" | "-h" => {
             print_help();
             0
@@ -60,7 +62,9 @@ fn print_help() {
            korus disasm <file.kor>                Print compiled VM bytecode\n\
            korus new <project_dir>                Scaffold a new Korus project\n\
            korus repl                             Interactive Korus agent shell\n\
-           korus stats [dir]                      Count .kor files and lines"
+           korus stats [dir]                      Count .kor files and lines\n\
+           korus features [--target N] [--list]   Verify feature coverage with a bounded while loop\n\
+           korus languages                        List all supported programming & infra languages"
     );
 }
 
@@ -724,3 +728,99 @@ fn extract_str_field(json_line: &str, key: &str) -> String {
     }
     out
 }
+
+fn cmd_features(args: &[String]) -> i32 {
+    let mut target: usize = 500;
+    let mut list_all = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                if i + 1 >= args.len() {
+                    eprintln!("--target requires an integer count");
+                    return 1;
+                }
+                match args[i + 1].parse::<usize>() {
+                    Ok(n) => target = n,
+                    Err(_) => {
+                        eprintln!("invalid --target integer `{}`", args[i + 1]);
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
+            "--list" => {
+                list_all = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown flag `{other}`");
+                return 1;
+            }
+        }
+    }
+
+    let report = korus_security::features::verify_feature_loop(target);
+    println!("=== Korus Feature & Coverage Loop Audit ===");
+    println!("Target Feature Capacity : {}", report.target_capacity);
+    println!("Bounded While Iterations: {}", report.loop_iterations);
+    println!("Loop Stopped Cleanly    : {}", report.loop_stopped_cleanly);
+    println!("Implemented & Verified  : {}", report.implemented_count);
+    println!("Open Roadmap Slots      : {}", report.uncovered_slots);
+    println!(
+        "Coverage Status         : {}",
+        if report.uncovered_slots == 0 && report.all_implemented_verified {
+            "FULL CAPACITY COVERED"
+        } else if report.all_implemented_verified {
+            "ALL IMPLEMENTED FEATURES VERIFIED (BOUNDED LOOP TERMINATED SAFELY)"
+        } else {
+            "INCOMPLETE"
+        }
+    );
+
+    if list_all {
+        println!("\n--- Implemented Feature Matrix ({}) ---", report.features.len());
+        for (idx, feat) in report.features.iter().enumerate() {
+            println!("{:03}. [{}] {}: {}", idx + 1, feat.id, feat.category, feat.title);
+        }
+    }
+    if report.loop_stopped_cleanly && report.all_implemented_verified { 0 } else { 1 }
+}
+
+fn cmd_languages() -> i32 {
+    let langs = korus_security::languages::SUPPORTED_LANGUAGES;
+    println!("=== Korus Polyglot Security Scanner Languages ({}) ===", langs.len());
+    for (idx, lang) in langs.iter().enumerate() {
+        let exts = if lang.extensions.is_empty() {
+            "-".to_string()
+        } else {
+            lang.extensions
+                .iter()
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let files = if lang.filenames.is_empty() {
+            String::new()
+        } else {
+            let mut s = String::from(" | files: ");
+            for (fi, f) in lang.filenames.iter().enumerate() {
+                if fi > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(f);
+            }
+            s
+        };
+        println!(
+            "{:02}. {:<18} [{:<22}] ext: {}{}",
+            idx + 1,
+            lang.display_name,
+            lang.ecosystem,
+            exts,
+            files
+        );
+    }
+    0
+}
+

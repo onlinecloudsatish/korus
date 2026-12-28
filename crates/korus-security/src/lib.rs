@@ -1,4 +1,7 @@
 pub mod crypto;
+pub mod features;
+pub mod languages;
+pub mod rules;
 
 use std::fmt;
 use std::fs;
@@ -291,46 +294,11 @@ fn collect_source_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
                 continue;
             }
             collect_source_files(&p, out)?;
-        } else if is_auditable_file(&p) {
+        } else if languages::is_supported_file(&p) {
             out.push(p);
         }
     }
     Ok(())
-}
-
-fn is_auditable_file(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "kor"
-            | "rs"
-            | "py"
-            | "js"
-            | "ts"
-            | "jsx"
-            | "tsx"
-            | "go"
-            | "c"
-            | "cc"
-            | "cpp"
-            | "h"
-            | "sh"
-            | "bash"
-            | "ps1"
-            | "bat"
-            | "yml"
-            | "yaml"
-            | "toml"
-            | "json"
-            | "env"
-    ) || path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n == "Dockerfile" || n.starts_with(".env"))
 }
 
 fn os_match(target_os: &[TargetOs], rule_os: &[TargetOs]) -> Vec<TargetOs> {
@@ -348,10 +316,17 @@ fn analyze_file(
     out: &mut Vec<SecurityProof>,
 ) {
     let file_str = file.display().to_string();
-    // Skip auditing the security scanner's own signature table
-    if file_str.ends_with("korus-security/src/lib.rs") {
+    // Skip auditing the security scanner's own signature tables
+    if file_str.ends_with("korus-security/src/lib.rs")
+        || file_str.ends_with("korus-security/src/rules.rs")
+        || file_str.ends_with("korus-security/src/languages.rs")
+    {
         return;
     }
+
+    let lang_id = languages::detect_language(file)
+        .map(|l| l.id)
+        .unwrap_or("unknown");
 
     let ext = file
         .extension()
@@ -369,6 +344,8 @@ fn analyze_file(
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
+
+        rules::evaluate_polyglot_rules(lang_id, &file_str, line_no, trimmed, &lower, target_os, out);
 
         // 1. Hardcoded secrets / private keys / cloud tokens
         if let Some(kind) = detect_hardcoded_secret(trimmed, &lower) {

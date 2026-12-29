@@ -67,7 +67,11 @@ korus pkg init .
 korus pkg lock .
 korus pkg verify .
 
-# Run the 500-capacity feature verification matrix & list all 80 supported languages
+# Run KCP/2.0 Ring-LWE + XMSS + Macaroon zero-trust capability wire server
+korus kcp-serve --issuer-seed my-issuer --kem-seed my-kem
+
+# Run the permanent N+1 continuous feature discovery loop (or fixed capacity) & list 80 languages
+korus features
 korus features --target 500
 korus languages
 ```

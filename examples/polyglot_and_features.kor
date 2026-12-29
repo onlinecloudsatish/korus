@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=511")
+    assert contains(audit, "implemented=512")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=511")
+    assert contains(audit, "implemented=512")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -315,4 +315,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let kcp_pk = PqKem.keygen("kcp-srv-seed")
     let kcp_msg = Kcp.seal_call(kcp_pk, "kcp-ent", "secure-args")
     assert Kcp.open_call("kcp-srv-seed", kcp_msg) == "secure-args"
+
+    assert Matrix.n_plus_1_scope() == 513
+    assert contains(Matrix.next_frontier(), "SLOT#513|KOR-NEXT-513|")
 }

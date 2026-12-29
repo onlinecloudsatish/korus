@@ -1237,7 +1237,8 @@ impl Checker {
             ("Json", "escape") | ("Json", "extract") => Type::Str,
             ("Polyglot", "detect") => Type::Str,
             ("Polyglot", "languages") => Type::List(Box::new(Type::Str)),
-            ("Matrix", "run_loop_check") => Type::Str,
+            ("Matrix", "run_loop_check") | ("Matrix", "next_frontier") => Type::Str,
+            ("Matrix", "n_plus_1_scope") => Type::Int,
             ("Guard", "is_email")
             | ("Guard", "is_uuid")
             | ("Guard", "no_sqli")

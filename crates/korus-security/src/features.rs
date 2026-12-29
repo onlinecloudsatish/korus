@@ -131,6 +131,7 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F109", "Rag", "Agentic Query Routing & Corrective RAG Relevance Grading (`Rag`)"),
     ("KOR-F110", "LLMOps", "Evaluation Suite (`Eval`), Key Success KPIs (`Metrics`), `korus eval` & OTLP `--otel` Export"),
     ("KOR-F111", "Protocols", "Korus Capability Protocol: XMSS-Signed Caps, Intent Guard, Toxic Output Quarantine & PQ Envelopes (`Kcp`)"),
+    ("KOR-F112", "Discovery", "Always-Open N+1 Continuous Feature Frontier & Gap Search Engine (`Matrix.n_plus_1_scope` / `next_frontier`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -230,6 +231,64 @@ pub fn verify_feature_loop(target_capacity: usize) -> CoverageAuditResult {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FrontierProposal {
+    pub slot_number: usize,
+    pub id: String,
+    pub category: String,
+    pub invention_proposal: String,
+}
+
+/// Continuously searches the implemented matrix and guarantees an open `(N + 1)`
+/// invention frontier candidate is always proposed beyond current capacity `N`.
+pub fn discover_next_frontier() -> FrontierProposal {
+    let features = collect_all_features();
+    let next_slot = features.len() + 1;
+    let existing_blob: String = features
+        .iter()
+        .map(|f| f.title.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let candidates: &[(&str, &str, &str)] = &[
+        ("fips 203", "PostQuantum", "Pure-Rust FIPS 203 ML-KEM-768 Kyber NTT Cipher Suite (`MlKem768`)"),
+        ("fips 204", "PostQuantum", "Pure-Rust FIPS 204 ML-DSA Dilithium Signatures (`MlDsa65`)"),
+        ("noise-pq", "Protocols", "Mutual Post-Quantum Noise/TLS Wire Framing for Remote KCP Daemons (`Kcp.tls_dial`)"),
+        ("smt symbolic", "Verification", "SMT-Free Symbolic Interval & Overflow Bound Solver (`Verify.prove`)"),
+        ("shadow diff", "Sandbox", "Speculative Shadow-FS Side-Effect Diff Before Tool Commit (`Shadow.diff`)"),
+        ("tpm attestation", "Security", "Hardware TPM 2.0 / TEE Remote Quote Attestor (`Attest.tpm_quote`)"),
+        ("raft cluster", "Orchestration", "Multi-Node Byzantine Raft Swarm State Replicator (`Cluster.raft`)"),
+    ];
+
+    for (needle, cat, title) in candidates {
+        if !existing_blob.contains(needle) {
+            return FrontierProposal {
+                slot_number: next_slot,
+                id: format!("KOR-NEXT-{next_slot}"),
+                category: (*cat).to_string(),
+                invention_proposal: (*title).to_string(),
+            };
+        }
+    }
+
+    FrontierProposal {
+        slot_number: next_slot,
+        id: format!("KOR-NEXT-{next_slot}"),
+        category: "Discovery".to_string(),
+        invention_proposal: format!(
+            "Autonomous Capability & Polyglot Frontier Synthesis Beyond Slot #{}",
+            features.len()
+        ),
+    }
+}
+
+/// Runs the dynamic `N + 1` bounded while loop where `N` is all implemented features
+/// and slot `N + 1` always remains an open scope for searching and inventing new features.
+pub fn verify_n_plus_1_loop() -> CoverageAuditResult {
+    let n = collect_all_features().len();
+    verify_feature_loop(n + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,8 +300,23 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 511);
+        assert_eq!(report.implemented_count, 512);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
+    }
+
+    #[test]
+    fn n_plus_1_continuous_discovery_always_leaves_one_frontier_slot() {
+        let report = verify_n_plus_1_loop();
+        assert_eq!(report.target_capacity, report.implemented_count + 1);
+        assert_eq!(report.loop_iterations, report.implemented_count + 1);
+        assert!(report.loop_stopped_cleanly);
+        assert!(report.all_implemented_verified);
+        assert_eq!(report.uncovered_slots, 1);
+
+        let next = discover_next_frontier();
+        assert_eq!(next.slot_number, report.implemented_count + 1);
+        assert!(next.id.starts_with("KOR-NEXT-"));
+        assert!(!next.invention_proposal.is_empty());
     }
 }

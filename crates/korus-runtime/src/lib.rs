@@ -2243,6 +2243,17 @@ impl Vm {
                     res.target_capacity
                 )))
             }
+            ("Matrix", "n_plus_1_scope") => {
+                let rep = korus_security::features::verify_n_plus_1_loop();
+                Ok(Value::Int(rep.target_capacity as i64))
+            }
+            ("Matrix", "next_frontier") => {
+                let f = korus_security::features::discover_next_frontier();
+                Ok(Value::Str(format!(
+                    "SLOT#{}|{}|{}|{}",
+                    f.slot_number, f.id, f.category, f.invention_proposal
+                )))
+            }
             ("Crypto", "merkle_root") => {
                 let items: Vec<String> = match args.first() {
                     Some(Value::List(list)) => list.iter().map(|v| v.to_string()).collect(),

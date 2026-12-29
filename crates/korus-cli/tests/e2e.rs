@@ -529,13 +529,24 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 511"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 512"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
-    assert!(feat_stdout.contains("KOR-F111"));
+    assert!(feat_stdout.contains("KOR-F112"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #513 [KOR-NEXT-513]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
+
+    // Verify default `korus features` always reserves N+1 (513) with 1 open search scope
+    let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
+    assert!(frontier_out.status.success());
+    let f_out = String::from_utf8_lossy(&frontier_out.stdout);
+    assert!(f_out.contains("Target Feature Capacity : 513"));
+    assert!(f_out.contains("Bounded While Iterations: 513"));
+    assert!(f_out.contains("Implemented & Verified  : 512"));
+    assert!(f_out.contains("Open Roadmap Slots      : 1"));
+    assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
     // 2. Verify `korus languages` covers 35+ popular languages
     let lang_out = Command::new(bin)

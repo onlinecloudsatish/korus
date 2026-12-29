@@ -84,7 +84,8 @@ fn print_help() {
            korus new <project_dir>                Scaffold a new Korus project\n\
            korus repl                             Interactive Korus agent shell\n\
            korus stats [dir]                      Count .kor files and lines\n\
-           korus features [--target N] [--list]   Verify feature coverage with a bounded while loop\n\
+           korus features [--target N|--frontier] [--list]\n\
+                                                  Run N+1 feature discovery & bounded coverage loop\n\
            korus languages                        List all supported programming & infra languages\n\
            korus fmt <file_or_dir> [--check]      Format .kor source indentation deterministically\n\
            korus doc <file.kor> [--out DOC.md]    Generate Markdown API & capability docs from AST\n\
@@ -821,7 +822,7 @@ fn extract_str_field(json_line: &str, key: &str) -> String {
 }
 
 fn cmd_features(args: &[String]) -> i32 {
-    let mut target: usize = 500;
+    let mut explicit_target: Option<usize> = None;
     let mut list_all = false;
     let mut i = 0;
     while i < args.len() {
@@ -832,13 +833,17 @@ fn cmd_features(args: &[String]) -> i32 {
                     return 1;
                 }
                 match args[i + 1].parse::<usize>() {
-                    Ok(n) => target = n,
+                    Ok(n) => explicit_target = Some(n),
                     Err(_) => {
                         eprintln!("invalid --target integer `{}`", args[i + 1]);
                         return 1;
                     }
                 }
                 i += 2;
+            }
+            "--frontier" => {
+                explicit_target = None;
+                i += 1;
             }
             "--list" => {
                 list_all = true;
@@ -851,7 +856,12 @@ fn cmd_features(args: &[String]) -> i32 {
         }
     }
 
-    let report = korus_security::features::verify_feature_loop(target);
+    let report = match explicit_target {
+        Some(t) => korus_security::features::verify_feature_loop(t),
+        None => korus_security::features::verify_n_plus_1_loop(),
+    };
+    let frontier = korus_security::features::discover_next_frontier();
+
     println!("=== Korus Feature & Coverage Loop Audit ===");
     println!("Target Feature Capacity : {}", report.target_capacity);
     println!("Bounded While Iterations: {}", report.loop_iterations);
@@ -860,7 +870,9 @@ fn cmd_features(args: &[String]) -> i32 {
     println!("Open Roadmap Slots      : {}", report.uncovered_slots);
     println!(
         "Coverage Status         : {}",
-        if report.uncovered_slots == 0 && report.all_implemented_verified {
+        if explicit_target.is_none() && report.uncovered_slots == 1 && report.all_implemented_verified {
+            "N+1 FRONTIER OPEN (CONTINUOUS FEATURE SEARCH ACTIVE)"
+        } else if report.uncovered_slots == 0 && report.all_implemented_verified {
             "FULL CAPACITY COVERED"
         } else if report.all_implemented_verified {
             "ALL IMPLEMENTED FEATURES VERIFIED (BOUNDED LOOP TERMINATED SAFELY)"
@@ -868,12 +880,20 @@ fn cmd_features(args: &[String]) -> i32 {
             "INCOMPLETE"
         }
     );
+    println!(
+        "N+1 Discovery Frontier  : Slot #{} [{}] ({}) — {}",
+        frontier.slot_number, frontier.id, frontier.category, frontier.invention_proposal
+    );
 
     if list_all {
         println!("\n--- Implemented Feature Matrix ({}) ---", report.features.len());
         for (idx, feat) in report.features.iter().enumerate() {
             println!("{:03}. [{}] {}: {}", idx + 1, feat.id, feat.category, feat.title);
         }
+        println!(
+            "{:03}. [{}] {}: <OPEN N+1 SEARCH SCOPE> {}",
+            frontier.slot_number, frontier.id, frontier.category, frontier.invention_proposal
+        );
     }
     if report.loop_stopped_cleanly && report.all_implemented_verified { 0 } else { 1 }
 }

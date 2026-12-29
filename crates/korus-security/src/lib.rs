@@ -1,11 +1,14 @@
 pub mod agentic;
+pub mod cfg;
 pub mod crypto;
 pub mod dataflow;
 pub mod features;
 pub mod kcp;
 pub mod languages;
+pub mod mldsa65;
 pub mod pqc_std;
 pub mod rules;
+pub mod wal;
 
 use std::fmt;
 use std::fs;
@@ -339,6 +342,7 @@ fn analyze_file(
         .to_ascii_lowercase();
 
     dataflow::analyze_dataflow(&file_str, &content, target_os, out);
+    cfg::analyze_cfg(&file_str, &content, target_os, out);
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;

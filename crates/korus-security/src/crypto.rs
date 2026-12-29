@@ -629,6 +629,44 @@ pub fn mlkem768_decaps_b64(dk_b64: &str, ct_b64: &str) -> Result<String, String>
     Ok(hex_encode(&ss))
 }
 
+pub fn mldsa65_keygen_pk_b64(seed: &[u8]) -> String {
+    let xi = crate::pqc_std::sha3_256_bytes(&[b"mldsa65-xi:", seed].concat());
+    let (pk, _) = crate::mldsa65::mldsa65_keygen_internal(&xi);
+    base64url_encode(&pk)
+}
+
+pub fn mldsa65_keygen_sk_b64(seed: &[u8]) -> String {
+    let xi = crate::pqc_std::sha3_256_bytes(&[b"mldsa65-xi:", seed].concat());
+    let (_, sk) = crate::mldsa65::mldsa65_keygen_internal(&xi);
+    base64url_encode(&sk)
+}
+
+pub fn mldsa65_sign_b64(sk_b64: &str, msg: &[u8], rnd_seed: &[u8]) -> Result<String, String> {
+    let sk_vec = base64_decode_bytes(sk_b64)?;
+    let sk: [u8; crate::mldsa65::MLDSA65_SK_BYTES] = sk_vec
+        .try_into()
+        .map_err(|_| "invalid ML-DSA-65 secret key length (expected 4032B)".to_string())?;
+    let rnd = crate::pqc_std::sha3_256_bytes(&[b"mldsa65-rnd:", rnd_seed].concat());
+    let sig = crate::mldsa65::mldsa65_sign_internal(&sk, msg, &rnd);
+    Ok(base64url_encode(&sig))
+}
+
+pub fn mldsa65_verify_b64(pk_b64: &str, msg: &[u8], sig_b64: &str) -> bool {
+    let Ok(pk_vec) = base64_decode_bytes(pk_b64) else {
+        return false;
+    };
+    let Ok(pk): Result<[u8; crate::mldsa65::MLDSA65_PK_BYTES], _> = pk_vec.try_into() else {
+        return false;
+    };
+    let Ok(sig_vec) = base64_decode_bytes(sig_b64) else {
+        return false;
+    };
+    let Ok(sig): Result<[u8; crate::mldsa65::MLDSA65_SIG_BYTES], _> = sig_vec.try_into() else {
+        return false;
+    };
+    crate::mldsa65::mldsa65_verify_internal(&pk, msg, &sig)
+}
+
 /// Pure-Rust HMAC-SHA256 6-digit TOTP generator (RFC 4226 / 6238 dynamic truncation).
 pub fn totp_generate_step(secret: &[u8], step: u64) -> String {
     let digest = hmac_sha256_bytes(secret, &step.to_be_bytes());

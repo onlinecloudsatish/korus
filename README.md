@@ -50,13 +50,13 @@ korus trace-view /tmp/trace.json
 # Evaluate workflows and report Key Success Metrics (success rate, latency, escalation, tool accuracy)
 korus eval examples/
 
-# Compile a .kor workflow ahead-of-time to a native C99 binary
+# Compile a .kor workflow (C99 native binary or standalone PQC/agentic executable bundle)
 korus compile examples/inventions_showcase.kor --out ./korus_app
 
-# Audit any project across Linux, macOS, and Windows (80 languages, 290 CWE rules)
+# Audit any project across Linux, macOS, and Windows (80 languages, 290 CWE rules + CFG + Dataflow)
 korus audit . --os all --strict
 
-# Audit codebase for Post-Quantum cryptography readiness (RSA/ECDSA/MD5 -> XMSS/Ring-LWE)
+# Audit codebase for Post-Quantum cryptography readiness (RSA/ECDSA/MD5 -> FIPS 203 ML-KEM / FIPS 204 ML-DSA)
 korus pq-audit . --strict
 
 # Generate Linux seccomp, macOS Seatbelt & Windows AppContainer sandbox profiles
@@ -67,8 +67,8 @@ korus pkg init .
 korus pkg lock .
 korus pkg verify .
 
-# Run KCP/2.0 Ring-LWE + XMSS + Macaroon zero-trust capability wire server
-korus kcp-serve --issuer-seed my-issuer --kem-seed my-kem
+# Run KCP/2.0 Ring-LWE + XMSS + Macaroon zero-trust capability wire server (with crash-safe WAL persistence)
+korus kcp-serve --issuer-seed my-issuer --kem-seed my-kem --state-dir ./kcp-state
 
 # Run the permanent N+1 continuous feature discovery loop (or fixed capacity) & list 80 languages
 korus features
@@ -82,18 +82,19 @@ korus languages
 
 1. **First-Class Multi-Agent Syntax (`agent`, `workflow`, `protocol`, `spawn`, `ask`, `tell`, `parallel`, `race`, `consensus`, `retry`)**
    Enforces turn/token budgets (`max_turns`, `max_tokens`), capability effects (`needs` / `provide`), refinement types (`where`), and protocol FSM transitions at compile time and runtime.
-2. **Complete Agentic AI Harness (`ToT`, `Vector`, `AgentMemory`, `HumanGate`, `Mcp`, `A2A`, `Skill`, `Rag`, `Eval`, `Metrics`)**
+2. **Complete Durable Agentic AI Harness (`ToT`, `Vector`, `AgentMemory`, `HumanGate`, `Mcp`, `A2A`, `Skill`, `Rag`, `Eval`, `Metrics`, `Llm.Local`)**
    * **Architectures & Search:** Tree of Thoughts (`ToT` branch/prune/best_path), Plan-and-Execute (`Dag`), ReAct, Reflexion, Supervisor, Hierarchical, Swarm/Handoffs, and Group Chat (`Blackboard`).
-   * **4-Tier Memory & Pure-Rust Vector Store:** Short-Term, Episodic, Semantic, and Procedural memory (`AgentMemory`) + embedded 64-dim trigram/BM25 `Vector` search & reranking.
-   * **Human-in-the-Loop (`HumanGate`):** Explicit approval gates plus persisted `interrupt` / `resume` state checkpoints.
+   * **Crash-Safe Fsync WAL Persistence (`WalLog` & `bind_wal`):** 4-tier `AgentMemory`, 64-dim `Vector` store, `HumanGate` checkpoints, and `korus kcp-serve --state-dir` persist across OS restarts via SHA-256 checksummed `fsync` Write-Ahead Logs.
+   * **Pure-Rust `Llm.Local` Loopback Inference:** Zero-subprocess `std::net::TcpStream` HTTP/1.1 client for local Ollama/vLLM endpoints alongside hardened TLS 1.2 `Llm.Http`.
    * **Native Protocols & Skills (Beyond MCP):** Security-pinned JSON-RPC 2.0 `Mcp` envelopes, **Next-Gen `Kcp` (Korus Capability Protocol)** with XMSS-signed scoped capability tokens, replay/budget limits, confused-deputy intent checks, toxic tool-output quarantine, Byzantine quorum & Ring-LWE PQ sessions, `A2A` AgentCard/tasks, and lazy `Skill` loading.
    * **Agentic RAG & LLMOps:** `Rag` query routing + Corrective RAG fallback, `Eval` faithfulness/rubric scoring, `Metrics` KPIs (task success rate, latency/tokens, escalation rate, tool accuracy), `korus eval`, and OpenTelemetry `--otel` span export.
 3. **Compile-Time Zero-Leak Information Flow (`Secret<T>`, `Tainted<T>`)**
    Prevents secrets from reaching logs, LLM prompts, vectors, or MCP/A2A envelopes and blocks unsanitized tainted data from SQL, OS command, path, and URL sinks.
-4. **80-Language Polyglot Cross-OS Loophole Scanner (`korus audit`)**
-   Scans 80 languages (Rust, Python, JS/TS, Go, Java, C/C++, C#, PHP, Ruby, Swift, Kotlin, COBOL, ABAP, Apex, Solidity, Vyper, Cairo, Rego, Terraform, Docker, Kubernetes, PowerShell, Bash, etc.) with 290 CWE rules, multi-line taint dataflow (`KOR-DF-001..006`), and SARIF 2.1.0 / Markdown / JSON proof exports.
-5. **Standards-Grade Post-Quantum Cryptography Suite (`MlKem768`, `PqMerkle`, `Aead`, `Crypto.sha3_256`, `korus pq-audit`)**
-   * `MlKem768` — NIST FIPS 203 ML-KEM-768 (`k=3`, NTT, `1184`B EK / `2400`B DK / `1088`B CT, Fujisaki-Okamoto CCA2 implicit rejection).
+4. **80-Language Polyglot Cross-OS Loophole & CFG Scanner (`korus audit`)**
+   Scans 80 languages (Rust, Python, JS/TS, Go, Java, C/C++, C#, PHP, Ruby, Swift, Kotlin, COBOL, ABAP, Apex, Solidity, Vyper, Cairo, Rego, Terraform, Docker, Kubernetes, PowerShell, Bash, etc.) with 290 CWE rules, multi-line taint dataflow (`KOR-DF-001..006`), multi-branch CFG sanitization-dominance analysis (`KOR-CFG-001..002`), and SARIF 2.1.0 / Markdown / JSON proof exports.
+5. **Standards-Grade Post-Quantum Cryptography Suite (`MlDsa65`, `MlKem768`, `PqMerkle`, `Aead`, `Crypto.sha3_256`, `korus pq-audit`)**
+   * `MlDsa65` — NIST FIPS 204 **ML-DSA-65** (`Dilithium3`) stateless lattice signatures (`1952`B PK / `4032`B SK / `3309`B sig, NTT $\zeta=1753 \bmod 8380417$).
+   * `MlKem768` — NIST FIPS 203 **ML-KEM-768** (`k=3`, NTT, `1184`B EK / `2400`B DK / `1088`B CT, Fujisaki-Okamoto CCA2 implicit rejection).
    * `PqMerkle` — Stateful multi-time 16-leaf XMSS-WOTS-SHA256 Merkle signatures with runtime leaf-reuse blocking.
    * `Aead` — RFC 8439 **ChaCha20-Poly1305** authenticated encryption alongside `Crypto.sha3_256` (NIST FIPS 202), `Crypto.sha256`, HMAC-SHA256, HKDF-SHA256, `Vault`, `ZkProof`, `Totp`, and `korus pq-audit`.
 
@@ -106,9 +107,9 @@ korus languages
 * [`crates/korus-parser`](crates/korus-parser) — Recursive-descent + Pratt parser
 * [`crates/korus-sema`](crates/korus-sema) — Type, effect, protocol FSM, taint & contract verifier
 * [`crates/korus-bytecode`](crates/korus-bytecode) — Stack-based VM instruction set & compiler
-* [`crates/korus-runtime`](crates/korus-runtime) — Cooperative actor VM, SHA-256 trace ledger, sandboxing & 50+ security modules
-* [`crates/korus-security`](crates/korus-security) — Cross-OS auditor, 80-language registry, 290 CWE rules, taint dataflow, PQC primitives & 503-feature verification matrix
-* [`crates/korus-cli`](crates/korus-cli) — `korus` CLI, C99 AOT compiler (`compile`), JSON-RPC 2.0 LSP (`lsp`), PQ package manager (`pkg`), sandbox generator (`sandbox`), and `pq-audit`
+* [`crates/korus-runtime`](crates/korus-runtime) — Cooperative actor VM, WAL persistence, `Llm.Local`, SHA-256 trace ledger, sandboxing & 50+ security modules
+* [`crates/korus-security`](crates/korus-security) — Cross-OS auditor, 80-language registry, 290 CWE rules, taint dataflow, multi-branch CFG analyzer, FIPS 202/203/204 PQC primitives & 517+1 feature matrix
+* [`crates/korus-cli`](crates/korus-cli) — `korus` CLI, C99/standalone binary compiler (`compile`), JSON-RPC 2.0 LSP (`lsp`), PQ package manager (`pkg`), WAL KCP server (`kcp-serve`), sandbox generator (`sandbox`), and `pq-audit`
 
 See [`docs/SPEC.md`](docs/SPEC.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ROADMAP.md`](docs/ROADMAP.md), and [`CHANGELOG.md`](CHANGELOG.md) for details.
 

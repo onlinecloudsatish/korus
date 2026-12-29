@@ -529,22 +529,22 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 513"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 517"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
-    assert!(feat_stdout.contains("KOR-F113"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #514 [KOR-NEXT-514]"));
+    assert!(feat_stdout.contains("KOR-F117"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #518 [KOR-NEXT-518]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (514) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (518) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 514"));
-    assert!(f_out.contains("Bounded While Iterations: 514"));
-    assert!(f_out.contains("Implemented & Verified  : 513"));
+    assert!(f_out.contains("Target Feature Capacity : 518"));
+    assert!(f_out.contains("Bounded While Iterations: 518"));
+    assert!(f_out.contains("Implemented & Verified  : 517"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -1690,6 +1690,274 @@ fn e2e_nist_fips203_mlkem768_fips202_sha3_and_rfc8439_chacha20_poly1305() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("FIPS203-RFC8439-OK"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_production_mldsa65_wal_restart_standalone_binary_local_http_and_cfg() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_prod4_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. WAL Crash-Safe Persistence across two separate `korus run` OS processes
+    let wal_dir = dir.join("wal_state");
+    let wal_w = dir.join("wal_writer.kor");
+    let wal_r = dir.join("wal_reader.kor");
+    let wal_dir_str = wal_dir.to_str().unwrap().replace('\\', "/");
+
+    fs::write(
+        &wal_w,
+        format!(
+            r#"fn main() -> Str {{
+    let replayed = Vector.bind_wal("{wal_dir_str}")
+    assert replayed == 0
+    assert Vector.upsert("kb", "doc1", "nist fips204 mldsa65 lattice signatures")
+    assert AgentMemory.remember("episodic", "deploy-check", "green-verified")
+    HumanGate.set_policy("prod_ship", "auto_approve")
+    assert HumanGate.interrupt("cp-restart", "stage=7")
+    "WAL-WROTE"
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let w_out = Command::new(bin).args(["run", wal_w.to_str().unwrap()]).output().unwrap();
+    assert!(
+        w_out.status.success(),
+        "wal writer failed:\n{}\n{}",
+        String::from_utf8_lossy(&w_out.stdout),
+        String::from_utf8_lossy(&w_out.stderr)
+    );
+
+    fs::write(
+        &wal_r,
+        format!(
+            r#"fn main() -> Str {{
+    let replayed = AgentMemory.bind_wal("{wal_dir_str}")
+    assert replayed >= 4
+    let hits = Vector.search("kb", "mldsa65 lattice", 1)
+    assert len(hits) == 1
+    assert contains(hits[0], "doc1:")
+    let recalled = AgentMemory.recall("episodic", "deploy-check")
+    assert len(recalled) == 1
+    assert contains(recalled[0], "green-verified")
+    assert HumanGate.approve("prod_ship", "restarted check")
+    assert HumanGate.resume("cp-restart") == "stage=7"
+    "WAL-RECOVERED"
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let r_out = Command::new(bin).args(["run", wal_r.to_str().unwrap()]).output().unwrap();
+    assert!(
+        r_out.status.success(),
+        "wal reader failed:\n{}\n{}",
+        String::from_utf8_lossy(&r_out.stdout),
+        String::from_utf8_lossy(&r_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&r_out.stdout).contains("WAL-RECOVERED"));
+
+    // 2. `korus kcp-serve --state-dir` persists replay nonces & call budget across server restarts
+    let kcp_dir = dir.join("kcp_wal");
+    let issuer_seed = "kcp-prod-issuer";
+    let kem_seed = "kcp-prod-kem";
+    let (cap, _, _) =
+        korus_security::kcp::mint_kcp_cap(issuer_seed.as_bytes(), 0, "scan_repo", "./docs/", 1)
+            .unwrap();
+    let kem_pk = korus_security::crypto::pq_kem_keygen(kem_seed.as_bytes());
+    let seal = |ent: &str, tok: &str, cid: &str, arg: &str| {
+        let (ct, ss) = korus_security::crypto::pq_kem_encaps(&kem_pk, ent.as_bytes()).unwrap();
+        let nonce = &korus_security::crypto::sha256_hex(ent.as_bytes())[..16];
+        let pt = format!("{tok}\t{cid}\tscan_repo\t{arg}");
+        let aead = korus_security::crypto::aead_encrypt_hex(ss.as_bytes(), nonce.as_bytes(), pt.as_bytes());
+        format!("{ct}|{nonce}|{aead}")
+    };
+
+    let mut srv1 = Command::new(bin)
+        .args([
+            "kcp-serve",
+            "--issuer-seed",
+            issuer_seed,
+            "--kem-seed",
+            kem_seed,
+            "--state-dir",
+            kcp_dir.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut sin = srv1.stdin.take().unwrap();
+        let call1 = seal("e1", &cap, "cid-once", "./docs/a.kor");
+        sin.write_all(format!("CALL {call1}\nQUIT\n").as_bytes()).unwrap();
+    }
+    let out1 = srv1.wait_with_output().unwrap();
+    assert!(out1.status.success());
+    let s1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(s1.contains("\"ok\":true") && s1.contains("\"remaining\":0"), "s1={s1}");
+
+    let mut srv2 = Command::new(bin)
+        .args([
+            "kcp-serve",
+            "--issuer-seed",
+            issuer_seed,
+            "--kem-seed",
+            kem_seed,
+            "--state-dir",
+            kcp_dir.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut sin = srv2.stdin.take().unwrap();
+        let replay_c1 = seal("e2", &cap, "cid-once", "./docs/a.kor");
+        let over_c2 = seal("e3", &cap, "cid-two", "./docs/b.kor");
+        sin.write_all(format!("CALL {replay_c1}\nCALL {over_c2}\nQUIT\n").as_bytes())
+            .unwrap();
+    }
+    let out2 = srv2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let s2 = String::from_utf8_lossy(&out2.stdout);
+    let lines2: Vec<&str> = s2.lines().collect();
+    assert_eq!(lines2.len(), 2, "s2={s2}");
+    assert!(lines2[0].contains("\"ok\":false"), "replay not blocked: {}", lines2[0]);
+    assert!(
+        lines2[1].contains("\"ok\":false") && lines2[1].contains("budget exhausted"),
+        "budget exhaustion across restart failed: {}",
+        lines2[1]
+    );
+
+    // 3. Standalone native binary compilation of full PQC + Agentic `.kor` + direct execution
+    let app_kor = dir.join("pqc_agent_app.kor");
+    let app_bin = dir.join("pqc_agent_bin");
+    fs::write(
+        &app_kor,
+        r#"fn main() -> Str {
+    let pk = MlDsa65.keygen_pk("standalone-bin-seed")
+    let sk = MlDsa65.keygen_sk("standalone-bin-seed")
+    let sig = MlDsa65.sign(sk, "compiled-payload-v1", "rnd-bin")
+    assert MlDsa65.verify(pk, "compiled-payload-v1", sig)
+    assert !MlDsa65.verify(pk, "compiled-payload-tampered", sig)
+    let wrong_pk = MlDsa65.keygen_pk("wrong-seed")
+    assert !MlDsa65.verify(wrong_pk, "compiled-payload-v1", sig)
+    "STANDALONE-MLDSA65-OK"
+}
+"#,
+    )
+    .unwrap();
+    let comp_out = Command::new(bin)
+        .args([
+            "compile",
+            app_kor.to_str().unwrap(),
+            "--out",
+            app_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        comp_out.status.success(),
+        "compile failed:\n{}\n{}",
+        String::from_utf8_lossy(&comp_out.stdout),
+        String::from_utf8_lossy(&comp_out.stderr)
+    );
+    let run_bin = Command::new(&app_bin).output().unwrap();
+    assert!(
+        run_bin.status.success(),
+        "standalone binary failed:\n{}\n{}",
+        String::from_utf8_lossy(&run_bin.stdout),
+        String::from_utf8_lossy(&run_bin.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_bin.stdout).contains("STANDALONE-MLDSA65-OK"));
+
+    // 4. Pure-Rust std::net::TcpStream HTTP/1.1 provider (`Llm.Local`) + SSRF isolation
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "{\"choices\":[{\"message\":{\"content\":\"PURE-RUST-TCP-OK\"}}]}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let llm_kor = dir.join("local_llm.kor");
+    fs::write(
+        &llm_kor,
+        format!(
+            r#"agent LocalWorker {{
+    model: "qwen3"
+    needs {{ Llm }}
+    system: "Test"
+}}
+
+fn main() -> Str needs {{ Llm }} {{
+    provide {{ Llm: Llm.Local("http://127.0.0.1:{port}/v1/chat/completions", "qwen3") }} {{
+        let w = spawn LocalWorker
+        ask w <- "hello local"
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let llm_out = Command::new(bin).args(["run", llm_kor.to_str().unwrap()]).output().unwrap();
+    assert!(
+        llm_out.status.success(),
+        "Llm.Local failed:\n{}\n{}",
+        String::from_utf8_lossy(&llm_out.stdout),
+        String::from_utf8_lossy(&llm_out.stderr)
+    );
+    srv_handle.join().unwrap();
+    assert!(String::from_utf8_lossy(&llm_out.stdout).contains("PURE-RUST-TCP-OK"));
+
+    let ssrf_local = dir.join("local_ssrf.kor");
+    fs::write(
+        &ssrf_local,
+        r#"fn main() -> Unit {
+    let _p = Llm.Local("http://10.0.0.5:8080/v1/chat", "evil")
+}
+"#,
+    )
+    .unwrap();
+    let ssrf_out = Command::new(bin).args(["run", ssrf_local.to_str().unwrap()]).output().unwrap();
+    assert!(!ssrf_out.status.success());
+    assert!(String::from_utf8_lossy(&ssrf_out.stderr).contains("SSRF blocked"));
+
+    // 5. Multi-branch CFG partial-sanitization analyzer (KOR-CFG-001)
+    let cfg_bad = dir.join("partial_branch.js");
+    fs::write(
+        &cfg_bad,
+        r#"function handle(req, res) {
+    let name = req.body.name;
+    if (req.query.safe) {
+        name = sanitize(name);
+    }
+    db.query("SELECT * FROM users WHERE name = '" + name + "'");
+}
+"#,
+    )
+    .unwrap();
+    let cfg_audit = Command::new(bin)
+        .args(["audit", cfg_bad.to_str().unwrap(), "--os", "all", "--strict"])
+        .output()
+        .unwrap();
+    assert!(!cfg_audit.status.success());
+    let cfg_stdout = String::from_utf8_lossy(&cfg_audit.stdout);
+    assert!(cfg_stdout.contains("KOR-CFG-001"), "expected KOR-CFG-001:\n{cfg_stdout}");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -6,13 +6,91 @@ use korus_runtime::{Value, Vm};
 use korus_sema::check_program;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
+fn try_run_embedded_binary(cli_args: &[String]) -> Option<i32> {
+    let exe_path = env::current_exe().ok()?;
+    let mut f = fs::File::open(exe_path).ok()?;
+    let total_len = f.metadata().ok()?.len();
+    const FOOTER_LEN: u64 = 80; // 8B len + 64B sha256_hex + 8B magic
+    if total_len < FOOTER_LEN {
+        return None;
+    }
+    f.seek(SeekFrom::End(-(FOOTER_LEN as i64))).ok()?;
+    let mut footer = [0u8; 80];
+    f.read_exact(&mut footer).ok()?;
+    if &footer[72..80] != b"KORUSB1!" {
+        return None;
+    }
+    let src_len = u64::from_le_bytes(footer[0..8].try_into().ok()?);
+    let expected_sha = std::str::from_utf8(&footer[8..72]).ok()?;
+    if src_len == 0 || src_len > 64 * 1024 * 1024 || FOOTER_LEN + src_len > total_len {
+        eprintln!("corrupted embedded Korus binary payload");
+        return Some(1);
+    }
+    let start_pos = total_len - FOOTER_LEN - src_len;
+    f.seek(SeekFrom::Start(start_pos)).ok()?;
+    let mut payload = vec![0u8; src_len as usize];
+    if f.read_exact(&mut payload).is_err() {
+        eprintln!("failed reading embedded Korus payload");
+        return Some(1);
+    }
+    let actual_sha = korus_security::crypto::sha256_hex(&payload);
+    if actual_sha != expected_sha {
+        eprintln!("security error: embedded Korus binary SHA-256 verification failed");
+        return Some(1);
+    }
+    let src = match String::from_utf8(payload) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("invalid UTF-8 payload in Korus binary: {e}");
+            return Some(1);
+        }
+    };
+    let _ = cli_args;
+    let prog = match Parser::from_source(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("parse error: {e}");
+            return Some(1);
+        }
+    };
+    if let Err(errs) = check_program(&prog) {
+        for e in errs {
+            eprintln!("{e}");
+        }
+        return Some(1);
+    }
+    let module = match compile_program(&prog) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("compile error: {e}");
+            return Some(1);
+        }
+    };
+    let mut vm = Vm::new(module);
+    match vm.run_function("main", Vec::new()) {
+        Ok(val) => {
+            if val != Value::Unit {
+                println!("{val}");
+            }
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("ERR  {e}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if let Some(code) = try_run_embedded_binary(&args) {
+        process::exit(code);
+    }
     if args.len() < 2 {
         print_help();
         process::exit(1);

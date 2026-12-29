@@ -133,6 +133,10 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F111", "Protocols", "Korus Capability Protocol: XMSS-Signed Caps, Intent Guard, Toxic Output Quarantine & PQ Envelopes (`Kcp`)"),
     ("KOR-F112", "Discovery", "Always-Open N+1 Continuous Feature Frontier & Gap Search Engine (`Matrix.n_plus_1_scope` / `next_frontier`)"),
     ("KOR-F113", "PostQuantum", "Standard NIST FIPS 202 (SHA3/SHAKE), FIPS 203 ML-KEM-768 Kyber NTT & RFC 8439 ChaCha20-Poly1305 (`MlKem768`, `Aead`)"),
+    ("KOR-F114", "PostQuantum", "Pure-Rust NIST FIPS 204 ML-DSA-65 Stateless Dilithium Signatures (`MlDsa65`)"),
+    ("KOR-F115", "Persistence", "Crash-Safe SHA-256 Fsync Write-Ahead Log Across Restarts (`wal.rs`, `bind_wal`, `kcp-serve --state-dir`)"),
+    ("KOR-F116", "Compiler", "Self-Contained Standalone Native Binary Bundler with SHA-256 Integrity (`korus compile`) & Native Loopback HTTP/1.1 Pool"),
+    ("KOR-F117", "SecurityRule", "Multi-Branch CFG Partial-Sanitization Bypass & Branch-Escape Analyzer (`KOR-CFG-001`, `KOR-CFG-002`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -301,7 +305,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 513);
+        assert_eq!(report.implemented_count, 517);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

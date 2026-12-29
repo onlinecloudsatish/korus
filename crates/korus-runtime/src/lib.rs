@@ -2,12 +2,13 @@ use korus_bytecode::{CompiledModule, ConstVal, Op};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
-use std::io::Write as IoWrite;
+use std::io::{Read as IoRead, Write as IoWrite};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -102,6 +103,7 @@ pub enum ProviderSpec {
     LlmRuleBased,
     LlmEcho,
     LlmHttp { url: String, model: String },
+    LlmLocal { url: String, model: String },
     FsMemory(Arc<Mutex<HashMap<String, String>>>),
     FsDisk(PathBuf),
     FsSimOs {
@@ -120,6 +122,9 @@ impl PartialEq for ProviderSpec {
             (Self::LlmRuleBased, Self::LlmRuleBased) => true,
             (Self::LlmEcho, Self::LlmEcho) => true,
             (Self::LlmHttp { url: u1, model: m1 }, Self::LlmHttp { url: u2, model: m2 }) => {
+                u1 == u2 && m1 == m2
+            }
+            (Self::LlmLocal { url: u1, model: m1 }, Self::LlmLocal { url: u2, model: m2 }) => {
                 u1 == u2 && m1 == m2
             }
             (Self::FsMemory(a), Self::FsMemory(b)) => Arc::ptr_eq(a, b),
@@ -285,6 +290,7 @@ pub struct SharedEngine {
     pub kcp_cap_usage: Mutex<HashMap<String, i64>>,
     pub kcp_nonces: Mutex<std::collections::HashSet<String>>,
     pub kcp_discharge_keys: Mutex<HashMap<String, String>>,
+    pub wal_log: Mutex<Option<korus_security::wal::WalLog>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -332,6 +338,7 @@ impl SharedEngine {
             kcp_cap_usage: Mutex::new(HashMap::new()),
             kcp_nonces: Mutex::new(std::collections::HashSet::new()),
             kcp_discharge_keys: Mutex::new(HashMap::new()),
+            wal_log: Mutex::new(None),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -339,6 +346,63 @@ impl SharedEngine {
             max_trace_events: 50_000,
             max_agents: 1_024,
         })
+    }
+
+    pub fn bind_wal_dir(&self, dir: &str) -> Result<usize, String> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return Err("WAL directory cannot be empty".into());
+        }
+        let wal = korus_security::wal::WalLog::open_in_dir(Path::new(trimmed), "korus_state.wal")?;
+        let entries = wal.load_verified()?;
+        let mut replayed = 0usize;
+        for e in entries {
+            match e.kind.as_str() {
+                "vec_upsert" => {
+                    self.vector_stores
+                        .lock()
+                        .unwrap()
+                        .entry(e.k1)
+                        .or_default()
+                        .insert(e.k2, e.val);
+                    replayed += 1;
+                }
+                "mem_set" => {
+                    self.agent_memory
+                        .lock()
+                        .unwrap()
+                        .entry(e.k1)
+                        .or_default()
+                        .insert(e.k2, e.val);
+                    replayed += 1;
+                }
+                "mem_del" => {
+                    if let Some(m) = self.agent_memory.lock().unwrap().get_mut(&e.k1) {
+                        m.remove(&e.k2);
+                    }
+                    replayed += 1;
+                }
+                "gate_policy" => {
+                    self.human_gates.lock().unwrap().insert(e.k1, e.val);
+                    replayed += 1;
+                }
+                "gate_int" => {
+                    self.human_checkpoints.lock().unwrap().insert(e.k1, (e.k2, e.val));
+                    replayed += 1;
+                }
+                _ => {}
+            }
+        }
+        *self.wal_log.lock().unwrap() = Some(wal);
+        Ok(replayed)
+    }
+
+    pub fn wal_append(&self, kind: &str, k1: &str, k2: &str, val: &str) -> Result<(), String> {
+        let mut guard = self.wal_log.lock().unwrap();
+        if let Some(wal) = guard.as_mut() {
+            wal.append(kind, k1, k2, val)?;
+        }
+        Ok(())
     }
 
     pub fn record(&self, kind: &str, actor: &str, detail: impl Into<String>) {
@@ -1464,6 +1528,9 @@ impl Vm {
                         "-fsSL",
                         "--proto",
                         "=https",
+                        "--tlsv1.2",
+                        "--retry",
+                        "2",
                         "--max-time",
                         "30",
                         "--config",
@@ -1502,6 +1569,24 @@ impl Vm {
                     });
                 }
                 String::from_utf8_lossy(&out.stdout).to_string()
+            }
+            ProviderSpec::LlmLocal { url, model } => {
+                let use_model = if model.is_empty() { "local-model" } else { &model };
+                let body = format!(
+                    "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+                    escape_json(use_model),
+                    escape_json(system),
+                    escape_json(prompt)
+                );
+                let api_key = self
+                    .engine
+                    .vault_store
+                    .lock()
+                    .unwrap()
+                    .get("LLM_API_KEY")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                local_http_post_json(&url, &body, &api_key, line)?
             }
             _ => {
                 return Err(RuntimeError {
@@ -3415,6 +3500,14 @@ impl Vm {
                 }
                 Ok(Value::List(best_path.into_iter().map(Value::Str).collect()))
             }
+            ("Vector", "bind_wal") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let replayed = self
+                    .engine
+                    .bind_wal_dir(&dir)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Int(replayed as i64))
+            }
             ("Vector", "upsert") => {
                 if args.iter().any(|v| v.is_secret()) {
                     return Err(RuntimeError {
@@ -3425,6 +3518,9 @@ impl Vm {
                 let store = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let id = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 let text = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .wal_append("vec_upsert", &store, &id, &text)
+                    .map_err(|e| RuntimeError { message: e, line })?;
                 self.engine
                     .vector_stores
                     .lock()
@@ -3478,6 +3574,14 @@ impl Vm {
                 let b = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 Ok(Value::Int(korus_security::agentic::cosine_similarity_pct(&a, &b)))
             }
+            ("AgentMemory", "bind_wal") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let replayed = self
+                    .engine
+                    .bind_wal_dir(&dir)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Int(replayed as i64))
+            }
             ("AgentMemory", "remember") => {
                 let tier = args.first().map(|v| v.to_string()).unwrap_or_default();
                 if !matches!(tier.as_str(), "short_term" | "episodic" | "semantic" | "procedural") {
@@ -3490,6 +3594,9 @@ impl Vm {
                 }
                 let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 let val = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .wal_append("mem_set", &tier, &key, &val)
+                    .map_err(|e| RuntimeError { message: e, line })?;
                 self.engine
                     .agent_memory
                     .lock()
@@ -3532,6 +3639,9 @@ impl Vm {
             ("AgentMemory", "forget") => {
                 let tier = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .wal_append("mem_del", &tier, &key, "")
+                    .map_err(|e| RuntimeError { message: e, line })?;
                 let removed = self
                     .engine
                     .agent_memory
@@ -3554,9 +3664,20 @@ impl Vm {
                     .unwrap_or(0) as i64;
                 Ok(Value::Int(n))
             }
+            ("HumanGate", "bind_wal") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let replayed = self
+                    .engine
+                    .bind_wal_dir(&dir)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Int(replayed as i64))
+            }
             ("HumanGate", "set_policy") => {
                 let gate = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let mode = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .wal_append("gate_policy", &gate, "", &mode)
+                    .map_err(|e| RuntimeError { message: e, line })?;
                 self.engine.human_gates.lock().unwrap().insert(gate, mode);
                 Ok(Value::Unit)
             }
@@ -3586,6 +3707,9 @@ impl Vm {
                 let cid = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let state = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 self.engine
+                    .wal_append("gate_int", &cid, "paused", &state)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine
                     .human_checkpoints
                     .lock()
                     .unwrap()
@@ -3611,6 +3735,9 @@ impl Vm {
                 *status = "resumed".into();
                 let restored = state.clone();
                 drop(map);
+                self.engine
+                    .wal_append("gate_int", &cid, "resumed", &restored)
+                    .map_err(|e| RuntimeError { message: e, line })?;
                 self.engine.record("human_resume", &cid, "resumed");
                 Ok(Value::Str(restored))
             }
@@ -4179,6 +4306,32 @@ impl Vm {
                     .map_err(|e| RuntimeError { message: e, line })?;
                 Ok(Value::Str(ss))
             }
+            ("MlDsa65", "keygen_pk") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::mldsa65_keygen_pk_b64(seed.as_bytes())))
+            }
+            ("MlDsa65", "keygen_sk") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::mldsa65_keygen_sk_b64(seed.as_bytes())))
+            }
+            ("MlDsa65", "sign") => {
+                let sk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let msg = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let rnd = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let sig = korus_security::crypto::mldsa65_sign_b64(&sk, msg.as_bytes(), rnd.as_bytes())
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(sig))
+            }
+            ("MlDsa65", "verify") => {
+                let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let msg = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let sig = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Bool(korus_security::crypto::mldsa65_verify_b64(
+                    &pk,
+                    msg.as_bytes(),
+                    &sig,
+                )))
+            }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {
                     return Err(RuntimeError {
@@ -4226,6 +4379,15 @@ impl Vm {
                 validate_https_url(&url, line)?;
                 let model = args.get(1).map(|v| v.to_string()).unwrap_or_default();
                 Ok(Value::Provider(ProviderSpec::LlmHttp { url, model }))
+            }
+            ("Llm", "Local") => {
+                let url = args
+                    .first()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "http://127.0.0.1:11434/v1/chat/completions".into());
+                validate_local_loopback_http_url(&url, line)?;
+                let model = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Provider(ProviderSpec::LlmLocal { url, model }))
             }
             ("Fs", "Memory") => Ok(Value::Provider(ProviderSpec::FsMemory(Arc::new(
                 Mutex::new(HashMap::new()),
@@ -4479,6 +4641,196 @@ fn is_rfc1918_172(host: &str) -> bool {
         }
     }
     false
+}
+
+fn parse_loopback_http_url(url: &str, line: usize) -> Result<(String, u16, String), RuntimeError> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(RuntimeError {
+            message: format!("unsafe URL contains whitespace or control chars: `{url}`"),
+            line,
+        });
+    }
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
+        return Err(RuntimeError {
+            message: format!(
+                "security error: Llm.Local requires an http:// loopback URL (got `{url}`)"
+            ),
+            line,
+        });
+    };
+    let (authority, req_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    if authority.contains('@') || authority.is_empty() {
+        return Err(RuntimeError {
+            message: format!("security error: invalid Llm.Local authority `{authority}`"),
+            line,
+        });
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let Some(end_bracket) = authority.find(']') else {
+            return Err(RuntimeError {
+                message: format!("security error: malformed IPv6 host `{authority}`"),
+                line,
+            });
+        };
+        let h = &authority[1..end_bracket];
+        let after = &authority[end_bracket + 1..];
+        let p = if after.is_empty() {
+            80
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| RuntimeError {
+                message: format!("invalid port in Llm.Local URL `{url}`"),
+                line,
+            })?
+        } else {
+            return Err(RuntimeError {
+                message: format!("invalid authority in Llm.Local URL `{url}`"),
+                line,
+            });
+        };
+        (h.to_ascii_lowercase(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().map_err(|_| RuntimeError {
+            message: format!("invalid port in Llm.Local URL `{url}`"),
+            line,
+        })?;
+        (h.to_ascii_lowercase(), p)
+    } else {
+        (authority.to_ascii_lowercase(), 80)
+    };
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err(RuntimeError {
+            message: format!(
+                "security error (SSRF blocked): Llm.Local only connects to loopback (127.0.0.1, localhost, ::1), got `{host}`"
+            ),
+            line,
+        });
+    }
+    Ok((host, port, req_path))
+}
+
+pub fn validate_local_loopback_http_url(url: &str, line: usize) -> Result<(), RuntimeError> {
+    parse_loopback_http_url(url, line).map(|_| ())
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + crlf_rel]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        pos += crlf_rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(chunk_len).min(raw.len());
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    out
+}
+
+fn local_http_post_json(
+    url: &str,
+    body: &str,
+    api_key: &str,
+    line: usize,
+) -> Result<String, RuntimeError> {
+    let (host, port, req_path) = parse_loopback_http_url(url, line)?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| RuntimeError {
+            message: format!("Llm.Local DNS resolution failed for `{host}:{port}`: {e}"),
+            line,
+        })?
+        .find(|a| a.ip().is_loopback())
+        .ok_or_else(|| RuntimeError {
+            message: format!("security error: `{host}` did not resolve to a loopback IP"),
+            line,
+        })?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| {
+        RuntimeError {
+            message: format!("Llm.Local connection failed to `{addr}`: {e}"),
+            line,
+        }
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut req = format!(
+        "POST {req_path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: korus-runtime/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if !api_key.is_empty() && !api_key.chars().any(|c| c.is_control()) {
+        req.push_str(&format!("Authorization: Bearer {api_key}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).map_err(|e| RuntimeError {
+        message: format!("Llm.Local write failed: {e}"),
+        line,
+    })?;
+    let _ = stream.flush();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).map_err(|e| RuntimeError {
+        message: format!("Llm.Local read failed: {e}"),
+        line,
+    })?;
+
+    let (hdr_bytes, body_bytes) = if let Some(idx) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&resp[..idx], &resp[idx + 4..])
+    } else if let Some(idx) = resp.windows(2).position(|w| w == b"\n\n") {
+        (&resp[..idx], &resp[idx + 2..])
+    } else {
+        return Err(RuntimeError {
+            message: "Llm.Local received malformed HTTP response without headers".into(),
+            line,
+        });
+    };
+
+    let hdr_str = String::from_utf8_lossy(hdr_bytes);
+    let status_line = hdr_str.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..=299).contains(&status_code) {
+        return Err(RuntimeError {
+            message: format!("Llm.Local HTTP error `{status_line}`"),
+            line,
+        });
+    }
+
+    let is_chunked = hdr_str
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let decoded = if is_chunked {
+        decode_chunked_body(body_bytes)
+    } else {
+        body_bytes.to_vec()
+    };
+    Ok(String::from_utf8_lossy(&decoded).to_string())
 }
 
 pub fn sanitize_relative_path(raw: &str, line: usize) -> Result<String, RuntimeError> {

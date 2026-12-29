@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=513")
+    assert contains(audit, "implemented=517")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=513")
+    assert contains(audit, "implemented=517")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -316,8 +316,8 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let kcp_msg = Kcp.seal_call(kcp_pk, "kcp-ent", "secure-args")
     assert Kcp.open_call("kcp-srv-seed", kcp_msg) == "secure-args"
 
-    assert Matrix.n_plus_1_scope() == 514
-    assert contains(Matrix.next_frontier(), "SLOT#514|KOR-NEXT-514|")
+    assert Matrix.n_plus_1_scope() == 518
+    assert contains(Matrix.next_frontier(), "SLOT#518|KOR-NEXT-518|")
     assert Crypto.sha3_256("abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
 
     let ml_ek = MlKem768.keygen_ek("fips203-example-seed")
@@ -327,4 +327,10 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let ml_ss1 = MlKem768.shared_secret(ml_bun)
     let ml_ss2 = MlKem768.decapsulate(ml_dk, ml_ct)
     assert Crypto.constant_time_eq(ml_ss1, ml_ss2)
+
+    let mldsa_pk = MlDsa65.keygen_pk("fips204-example-seed")
+    let mldsa_sk = MlDsa65.keygen_sk("fips204-example-seed")
+    let mldsa_sig = MlDsa65.sign(mldsa_sk, "korus-fips204-attestation", "det-rnd")
+    assert MlDsa65.verify(mldsa_pk, "korus-fips204-attestation", mldsa_sig)
+    assert !MlDsa65.verify(mldsa_pk, "tampered-attestation", mldsa_sig)
 }

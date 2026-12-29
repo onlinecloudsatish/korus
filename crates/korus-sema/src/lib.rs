@@ -796,6 +796,7 @@ impl Checker {
                         | "Metrics"
                         | "Kcp"
                         | "MlKem768"
+                        | "MlDsa65"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1320,14 +1321,15 @@ impl Checker {
                 }
                 Type::Bool
             }
+            ("Vector", "bind_wal") | ("Vector", "similarity") => Type::Int,
             ("Vector", "search") | ("Vector", "rerank") => Type::List(Box::new(Type::Str)),
-            ("Vector", "similarity") => Type::Int,
             ("AgentMemory", "remember") | ("AgentMemory", "forget") => Type::Bool,
             ("AgentMemory", "recall") => Type::List(Box::new(Type::Str)),
-            ("AgentMemory", "snapshot_tier") => Type::Int,
+            ("AgentMemory", "snapshot_tier") | ("AgentMemory", "bind_wal") => Type::Int,
             ("HumanGate", "set_policy") => Type::Unit,
             ("HumanGate", "approve") | ("HumanGate", "interrupt") => Type::Bool,
             ("HumanGate", "resume") | ("HumanGate", "status") => Type::Str,
+            ("HumanGate", "bind_wal") => Type::Int,
             ("Mcp", "register_tool") | ("Mcp", "tools_list") => Type::Str,
             ("Mcp", "call_envelope") => {
                 if args.iter().any(|t| t.contains_secret()) {
@@ -1382,6 +1384,8 @@ impl Checker {
             | ("MlKem768", "ciphertext")
             | ("MlKem768", "shared_secret")
             | ("MlKem768", "decapsulate") => Type::Str,
+            ("MlDsa65", "keygen_pk") | ("MlDsa65", "keygen_sk") | ("MlDsa65", "sign") => Type::Str,
+            ("MlDsa65", "verify") => Type::Bool,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {
@@ -1403,7 +1407,9 @@ impl Checker {
                 }
                 Type::Any
             }
-            ("Llm", "Scripted") | ("Llm", "RuleBased") | ("Llm", "Echo") => Type::Any,
+            ("Llm", "Local") | ("Llm", "Scripted") | ("Llm", "RuleBased") | ("Llm", "Echo") => {
+                Type::Any
+            }
             ("Fs", "read") => {
                 self.require_capability("Fs", span);
                 if args.first().is_some_and(|t| t.contains_taint()) {

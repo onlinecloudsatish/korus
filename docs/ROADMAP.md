@@ -32,8 +32,8 @@
 - [x] End-to-end orchestration examples & automated test suite
 - [ ] Scale path toward 100k -> 1M+ LOC (stdlib, package registry, native LLVM/C backend, LSP, property fuzzer)
 
-## Milestone 6: Polyglot Security, Future Cyber Defenses & `N + 1` Continuous Feature Matrix (513 Implemented + Slot #514 Open)
-- [x] 80-language polyglot detector, 290 CWE rules, multi-line taint `dataflow.rs` (`KOR-DF-001..006`), and `KOR-FUT-001..006`
-- [x] Always-open `N + 1` feature verification & discovery loop (`korus features` -> `513 + 1` open search frontier slot `KOR-NEXT-514`, `korus features --target 500` -> `513/500`)
-- [x] Native C99 AOT Compiler (`korus compile`), JSON-RPC 2.0 IDE LSP (`korus lsp`), XMSS-WOTS PQ-Signed Packages (`korus pkg`), KCP Wire Server (`korus kcp-serve`), Cross-OS Kernel Sandbox (`korus sandbox`), `fmt` / `doc` / `bench` / `doctor` / `pq-audit` / `eval` / `--otel`
-- [x] Standards-Grade PQC & Cryptography (`MlKem768` NIST FIPS 203, `SHA3-256`/`SHA3-512`/`SHAKE` NIST FIPS 202, `ChaCha20-Poly1305` RFC 8439 `Aead`, `PqMerkle` XMSS-WOTS, `Kcp`, `ToT`, `Vector`, `AgentMemory`, `HumanGate`, `Mcp`, `A2A`, `Skill`, `Rag`, `Eval`, `Metrics`, `Matrix.next_frontier`, etc.)
+## Milestone 6: Polyglot Security, Future Cyber Defenses & `N + 1` Continuous Feature Matrix (517 Implemented + Slot #518 Open)
+- [x] 80-language polyglot detector, 290 CWE rules, multi-line taint `dataflow.rs` (`KOR-DF-001..006`), multi-branch CFG analyzer `cfg.rs` (`KOR-CFG-001..002`), and `KOR-FUT-001..006`
+- [x] Always-open `N + 1` feature verification & discovery loop (`korus features` -> `517 + 1` open search frontier slot `KOR-NEXT-518`, `korus features --target 500` -> `517/500`)
+- [x] Native C99 + Standalone Executable Compiler (`korus compile`), JSON-RPC 2.0 IDE LSP (`korus lsp`), XMSS-WOTS PQ-Signed Packages (`korus pkg`), Persistent WAL KCP Wire Server (`korus kcp-serve --state-dir`), Cross-OS Kernel Sandbox (`korus sandbox`), Pure-Rust `std::net::TcpStream` `Llm.Local`, `fmt` / `doc` / `bench` / `doctor` / `pq-audit` / `eval` / `--otel`
+- [x] Standards-Grade PQC & Durable Agentic Runtime (`MlDsa65` NIST FIPS 204, `MlKem768` NIST FIPS 203, `SHA3-256`/`SHA3-512`/`SHAKE` NIST FIPS 202, `ChaCha20-Poly1305` RFC 8439 `Aead`, `PqMerkle` XMSS-WOTS, `WalLog` crash-safe `fsync` disk persistence for `Vector`/`AgentMemory`/`HumanGate`, `Kcp`, `ToT`, `Mcp`, `A2A`, `Skill`, `Rag`, `Eval`, `Metrics`, `Matrix.next_frontier`)

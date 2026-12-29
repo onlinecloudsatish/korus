@@ -611,6 +611,9 @@ pub fn mlkem768_encaps_b64(ek_b64: &str, entropy: &[u8]) -> Result<(String, Stri
     let ek: [u8; crate::pqc_std::MLKEM768_PK_BYTES] = ek_vec
         .try_into()
         .map_err(|_| "invalid ML-KEM-768 public key length (expected 1184B)".to_string())?;
+    if !crate::pqc_std::mlkem768_check_ek(&ek) {
+        return Err("invalid ML-KEM-768 encapsulation key failed FIPS 203 §7.2 check".to_string());
+    }
     let m = crate::pqc_std::sha3_256_bytes(&[b"mlkem-m:", entropy].concat());
     let (ss, ct) = crate::pqc_std::mlkem768_encaps_internal(&ek, &m);
     Ok((base64url_encode(&ct), hex_encode(&ss)))
@@ -621,6 +624,9 @@ pub fn mlkem768_decaps_b64(dk_b64: &str, ct_b64: &str) -> Result<String, String>
     let dk: [u8; crate::pqc_std::MLKEM768_SK_BYTES] = dk_vec
         .try_into()
         .map_err(|_| "invalid ML-KEM-768 secret key length (expected 2400B)".to_string())?;
+    if !crate::pqc_std::mlkem768_check_dk(&dk) {
+        return Err("invalid ML-KEM-768 decapsulation key failed FIPS 203 §7.3 check".to_string());
+    }
     let ct_vec = base64_decode_bytes(ct_b64)?;
     let ct: [u8; crate::pqc_std::MLKEM768_CT_BYTES] = ct_vec
         .try_into()

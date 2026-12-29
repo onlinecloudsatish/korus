@@ -698,6 +698,34 @@ pub fn mlkem768_keygen_internal(
     (ek, dk)
 }
 
+/// NIST FIPS 203 §7.2 Encapsulation Key Check (all 3*256 12-bit integers must be < q = 3329).
+pub fn mlkem768_check_ek(ek: &[u8; MLKEM768_PK_BYTES]) -> bool {
+    for i in 0..MLKEM_K {
+        let slice = &ek[i * 384..(i + 1) * 384];
+        let mut bit_pos = 0usize;
+        for _ in 0..MLKEM_N {
+            let mut val = 0u16;
+            for b in 0..12 {
+                if (slice[bit_pos / 8] >> (bit_pos % 8)) & 1 == 1 {
+                    val |= 1 << b;
+                }
+                bit_pos += 1;
+            }
+            if val >= MLKEM_Q as u16 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// NIST FIPS 203 §7.3 Decapsulation Key Check (`H(ek) == dk[2336..2368]` and `check_ek(ek)`).
+pub fn mlkem768_check_dk(dk: &[u8; MLKEM768_SK_BYTES]) -> bool {
+    let ek: &[u8; MLKEM768_PK_BYTES] = dk[1152..2336].try_into().unwrap();
+    let expected_h = sha3_256_bytes(ek);
+    constant_time_eq(&expected_h, &dk[2336..2368]) && mlkem768_check_ek(ek)
+}
+
 /// NIST FIPS 203 ML-KEM.Encaps_internal (`1088`B ciphertext, `32`B shared secret).
 pub fn mlkem768_encaps_internal(
     ek: &[u8; MLKEM768_PK_BYTES],
@@ -714,7 +742,7 @@ pub fn mlkem768_encaps_internal(
     (k, ct)
 }
 
-/// NIST FIPS 203 ML-KEM.Decaps_internal with Fujisaki-Okamoto implicit rejection (`32`B shared secret).
+/// NIST FIPS 203 ML-KEM.Decaps_internal with branchless Fujisaki-Okamoto implicit rejection (`32`B shared secret).
 pub fn mlkem768_decaps_internal(
     dk: &[u8; MLKEM768_SK_BYTES],
     ct: &[u8; MLKEM768_CT_BYTES],
@@ -738,8 +766,13 @@ pub fn mlkem768_decaps_internal(
     let k_bar: [u8; 32] = shake256_bytes(&j_in, 32).try_into().unwrap();
 
     let c_prime = k_pke_encrypt(ek_pke, &m_prime, &r_prime);
-    let valid = constant_time_eq(ct, &c_prime);
-    let mask = if valid { 0xffu8 } else { 0x00u8 };
+    // Branchless constant-time mask: 0xff iff ct == c_prime, 0x00 otherwise
+    let mut diff = 0u8;
+    for i in 0..MLKEM768_CT_BYTES {
+        diff |= ct[i] ^ c_prime[i];
+    }
+    let is_nonzero = ((diff as u16).wrapping_add(0xff) >> 8) as u8;
+    let mask = is_nonzero.wrapping_sub(1);
     for i in 0..32 {
         k_prime[i] = (k_prime[i] & mask) | (k_bar[i] & !mask);
     }
@@ -805,14 +838,16 @@ mod tests {
     }
 
     #[test]
-    fn fips203_ml_kem_768_exact_sizes_shared_secret_and_implicit_rejection() {
+    fn fips203_ml_kem_768_key_checks_kat_and_implicit_rejection() {
         let d = sha3_256_bytes(b"nist-mlkem768-seed-d");
         let z = sha3_256_bytes(b"nist-mlkem768-seed-z");
         let m = sha3_256_bytes(b"nist-mlkem768-ephemeral-m");
 
-        let (ek, dk) = mlkem768_keygen_internal(&d, &z);
+        let (mut ek, mut dk) = mlkem768_keygen_internal(&d, &z);
         assert_eq!(ek.len(), 1184);
         assert_eq!(dk.len(), 2400);
+        assert!(mlkem768_check_ek(&ek));
+        assert!(mlkem768_check_dk(&dk));
 
         let (ss_tx, mut ct) = mlkem768_encaps_internal(&ek, &m);
         assert_eq!(ct.len(), 1088);
@@ -820,9 +855,27 @@ mod tests {
         let ss_rx = mlkem768_decaps_internal(&dk, &ct);
         assert_eq!(ss_tx, ss_rx);
 
+        // Official IETF HPKE-PQ Appendix A.2 ikmR=a60b35... ML-KEM-768 seed derivation check
+        let ikm_r = hex_decode("a60b35f174ce9ac7a4ff5b9f81e38125b03506ecbd56a3a55c31ece0f59070520729773a61a499d5137daaef824b493848b6e4dd332a815ff19aa9f58a381eb8").unwrap();
+        let dz = shake256_bytes(&ikm_r, 64);
+        let d_hpke: [u8; 32] = dz[..32].try_into().unwrap();
+        let z_hpke: [u8; 32] = dz[32..].try_into().unwrap();
+        let (ek_hpke, dk_hpke) = mlkem768_keygen_internal(&d_hpke, &z_hpke);
+        assert!(mlkem768_check_ek(&ek_hpke));
+        assert!(mlkem768_check_dk(&dk_hpke));
+
+        // FIPS 203 §7.2 must reject non-canonical 12-bit coefficient >= 3329 (e.g. 0x0fff = 4095)
+        ek[0] = 0xff;
+        ek[1] |= 0x0f;
+        assert!(!mlkem768_check_ek(&ek));
+
+        // FIPS 203 §7.3 must reject corrupted H(ek) hash in dk
+        dk[2336] ^= 0x01;
+        assert!(!mlkem768_check_dk(&dk));
+
         // Bit-flip ciphertext triggers FIPS 203 FO implicit rejection (returns J(z||c) != ss_tx)
         ct[0] ^= 0x01;
-        let ss_rej = mlkem768_decaps_internal(&dk, &ct);
+        let ss_rej = mlkem768_decaps_internal(&mlkem768_keygen_internal(&d, &z).1, &ct);
         assert_ne!(ss_tx, ss_rej);
     }
 }

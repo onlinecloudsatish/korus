@@ -529,22 +529,22 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 520"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 524"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
-    assert!(feat_stdout.contains("KOR-F120"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #521 [KOR-NEXT-521]"));
+    assert!(feat_stdout.contains("KOR-F124"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #525 [KOR-NEXT-525]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (521) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (525) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 521"));
-    assert!(f_out.contains("Bounded While Iterations: 521"));
-    assert!(f_out.contains("Implemented & Verified  : 520"));
+    assert!(f_out.contains("Target Feature Capacity : 525"));
+    assert!(f_out.contains("Bounded While Iterations: 525"));
+    assert!(f_out.contains("Implemented & Verified  : 524"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -1580,15 +1580,27 @@ fn e2e_kcp_wire_multiprocess_server_and_macaroon_attenuation() {
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap());
 
-    // 1. Wire handshake -> fetch server Ring-LWE KEM PK & XMSS root PK
+    // 1. Wire handshake -> fetch & verify server FIPS 203 ML-KEM-768 EK + FIPS 204 ML-DSA-65 sig + XMSS root PK
     stdin.write_all(b"HANDSHAKE\n").unwrap();
     stdin.flush().unwrap();
     let mut hs_line = String::new();
     reader.read_line(&mut hs_line).unwrap();
-    assert!(hs_line.contains("\"protocol\":\"kcp/2.0\""));
-    let kem_pk_start = hs_line.find("\"kem_pk\":\"").unwrap() + 10;
-    let kem_pk_end = hs_line[kem_pk_start..].find('"').unwrap() + kem_pk_start;
-    let kem_pk = &hs_line[kem_pk_start..kem_pk_end];
+    assert!(hs_line.contains("\"protocol\":\"kcp/2.0+fips203+fips204\""));
+    let extract = |key: &str| -> String {
+        let pat = format!("\"{key}\":\"");
+        let start = hs_line.find(&pat).unwrap() + pat.len();
+        let end = hs_line[start..].find('"').unwrap() + start;
+        hs_line[start..end].to_string()
+    };
+    let xmss_pk = extract("xmss_root_pk");
+    let mlkem_ek = extract("mlkem_ek");
+    let mldsa_pk = extract("mldsa_pk");
+    let hsig = extract("handshake_sig");
+    let hmsg = format!("kcp/3.0|{xmss_pk}|{mlkem_ek}");
+    assert!(
+        korus_security::crypto::mldsa65_verify_b64(&mldsa_pk, hmsg.as_bytes(), &hsig),
+        "handshake signature failed"
+    );
 
     // 2. Mint root cap (5 calls, ./workspace/) -> monotonically attenuate to sub-agent (1 call, ./workspace/docs/)
     let (root_cap, _, _) = korus_security::kcp::mint_kcp_cap(
@@ -1601,14 +1613,14 @@ fn e2e_kcp_wire_multiprocess_server_and_macaroon_attenuation() {
     .unwrap();
     let sub_cap = korus_security::kcp::attenuate_kcp_cap(&root_cap, "./workspace/docs/", 1).unwrap();
 
-    // Helper: encrypt inner frame using server's Ring-LWE KEM PK + AEAD
+    // Helper: encrypt inner frame using FIPS 203 ML-KEM-768 EK + AEAD
     let seal = |ent: &str, token: &str, call_id: &str, arg: &str| -> String {
-        let (ct, ss) = korus_security::crypto::pq_kem_encaps(kem_pk, ent.as_bytes()).unwrap();
+        let (ct, ss) = korus_security::crypto::mlkem768_encaps_b64(&mlkem_ek, ent.as_bytes()).unwrap();
         let nonce = &korus_security::crypto::sha256_hex(ent.as_bytes())[..16];
         let pt = format!("{token}\t{call_id}\tfs_read\t{arg}");
         let aead_ct =
             korus_security::crypto::aead_encrypt_hex(ss.as_bytes(), nonce.as_bytes(), pt.as_bytes());
-        format!("{ct}|{nonce}|{aead_ct}")
+        format!("mlkem768:{ct}|{nonce}|{aead_ct}")
     };
 
     // 3. Attempt out-of-scope access (./workspace/secrets.kor) with attenuated token -> blocked over wire
@@ -2076,3 +2088,102 @@ fn e2e_github_inspired_mcp_audit_tcp_kcp_and_mldsa65_receipts() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_c99_aot_structs_sha256_verify_prove_and_kcp_fips() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_c99_verify_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Native C99 AOT compile + run with structs, strings, Guard, Crypto.sha256, Verify.prove
+    let src_kor = dir.join("aot_verify.kor");
+    let out_c = dir.join("aot_verify.c");
+    let out_bin = dir.join("aot_verify_bin");
+    fs::write(
+        &src_kor,
+        r#"type Percent = Int where self >= 0 && self <= 100
+struct Metric {
+    name: Str,
+    score: Int,
+}
+fn main() -> Int {
+    let mut m = Metric { name: "audit-ok", score: 80 }
+    m.score += 15
+    let p: Percent = 95
+    assert Verify.prove(p * 2 <= 200)
+    assert Verify.prove(Verify.interval_safe(p, p + 5, 0, 100))
+    let clean = Guard.no_sqli(m.name) && Guard.no_cmdi(m.name)
+    let digest = Crypto.sha256("abc")
+    let eq = Crypto.constant_time_eq(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let name_ok = m.name == "audit-ok" && contains(m.name, "ok") && len(m.name) == 8
+    if clean && eq && name_ok { m.score } else { 0 }
+}
+"#,
+    )
+    .unwrap();
+
+    let comp = Command::new(bin)
+        .args([
+            "compile",
+            src_kor.to_str().unwrap(),
+            "--emit-c",
+            out_c.to_str().unwrap(),
+            "--out",
+            out_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        comp.status.success(),
+        "compile failed:\n{}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let c_src = fs::read_to_string(&out_c).unwrap();
+    assert!(c_src.contains("typedef struct"));
+    assert!(c_src.contains("korus_sha256_hex"));
+    assert!(c_src.contains("korus_guard_no_sqli"));
+
+    let run_bin = Command::new(&out_bin).output().unwrap();
+    assert!(run_bin.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "95");
+
+    // 2. Statically reject unprovable Verify.prove and proven division-by-zero
+    let bad_prove = dir.join("bad_prove.kor");
+    fs::write(
+        &bad_prove,
+        r#"fn bad(x: Int) -> Bool {
+    Verify.prove(x < 10)
+}
+fn main() -> Int { 0 }
+"#,
+    )
+    .unwrap();
+    let bad_out = Command::new(bin)
+        .args(["check", bad_prove.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("Verify.prove failed"));
+
+    let bad_div = dir.join("bad_div.kor");
+    fs::write(
+        &bad_div,
+        r#"fn bad(x: Int) -> Int {
+    let z = 7 - 7
+    x / z
+}
+fn main() -> Int { 0 }
+"#,
+    )
+    .unwrap();
+    let bad_div_out = Command::new(bin)
+        .args(["check", bad_div.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_div_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_div_out.stderr).contains("division by zero"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

@@ -623,6 +623,222 @@ pub fn mldsa65_verify_internal(
     constant_time_eq(c_tilde, &c_tilde_prime)
 }
 
+/// FIPS 204 Algorithm 2 ML-DSA-65 context-bound signing (`ctx.len() <= 255`).
+pub fn mldsa65_sign_ctx(
+    sk: &[u8; MLDSA65_SK_BYTES],
+    msg: &[u8],
+    ctx: &[u8],
+    rnd: &[u8; 32],
+) -> Result<[u8; MLDSA65_SIG_BYTES], String> {
+    if ctx.len() > 255 {
+        return Err("FIPS 204 context string exceeds 255 bytes".into());
+    }
+    let tr = &sk[64..128];
+    let mut mu_in = Vec::with_capacity(64 + 2 + ctx.len() + msg.len());
+    mu_in.extend_from_slice(tr);
+    mu_in.push(0x00);
+    mu_in.push(ctx.len() as u8);
+    mu_in.extend_from_slice(ctx);
+    mu_in.extend_from_slice(msg);
+    let mu: [u8; 64] = shake256_bytes(&mu_in, 64).try_into().unwrap();
+    Ok(mldsa65_sign_mu(sk, &mu, rnd))
+}
+
+/// FIPS 204 Algorithm 3 ML-DSA-65 context-bound verification (`ctx.len() <= 255`).
+pub fn mldsa65_verify_ctx(
+    pk: &[u8; MLDSA65_PK_BYTES],
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &[u8; MLDSA65_SIG_BYTES],
+) -> bool {
+    if ctx.len() > 255 {
+        return false;
+    }
+    let tr = shake256_bytes(pk, 64);
+    let mut mu_in = Vec::with_capacity(64 + 2 + ctx.len() + msg.len());
+    mu_in.extend_from_slice(&tr);
+    mu_in.push(0x00);
+    mu_in.push(ctx.len() as u8);
+    mu_in.extend_from_slice(ctx);
+    mu_in.extend_from_slice(msg);
+    let mu: [u8; 64] = shake256_bytes(&mu_in, 64).try_into().unwrap();
+    mldsa65_verify_mu(pk, &mu, sig)
+}
+
+fn mldsa65_sign_mu(
+    sk: &[u8; MLDSA65_SK_BYTES],
+    mu: &[u8; 64],
+    rnd: &[u8; 32],
+) -> [u8; MLDSA65_SIG_BYTES] {
+    let rho: [u8; 32] = sk[0..32].try_into().unwrap();
+    let k_seed = &sk[32..64];
+    let mut off = 128;
+    let mut s1_hat = [[0i64; MLDSA_N]; MLDSA_L];
+    for i in 0..MLDSA_L {
+        s1_hat[i] = ntt(unpack_eta4(&sk[off..off + 128]));
+        off += 128;
+    }
+    let mut s2_hat = [[0i64; MLDSA_N]; MLDSA_K];
+    for i in 0..MLDSA_K {
+        s2_hat[i] = ntt(unpack_eta4(&sk[off..off + 128]));
+        off += 128;
+    }
+    let mut t0_hat = [[0i64; MLDSA_N]; MLDSA_K];
+    for i in 0..MLDSA_K {
+        t0_hat[i] = ntt(unpack_t0(&sk[off..off + 416]));
+        off += 416;
+    }
+    let mut a_hat = [[[0i64; MLDSA_N]; MLDSA_L]; MLDSA_K];
+    for i in 0..MLDSA_K {
+        for j in 0..MLDSA_L {
+            a_hat[i][j] = sample_ntt_a(&rho, j as u8, i as u8);
+        }
+    }
+    let mut rp_in = Vec::with_capacity(32 + 32 + 64);
+    rp_in.extend_from_slice(k_seed);
+    rp_in.extend_from_slice(rnd);
+    rp_in.extend_from_slice(mu);
+    let rho_prime: [u8; 64] = shake256_bytes(&rp_in, 64).try_into().unwrap();
+    let mut kappa = 0u16;
+    loop {
+        let y: [[i64; MLDSA_N]; MLDSA_L] =
+            std::array::from_fn(|j| expand_mask(&rho_prime, kappa + j as u16));
+        kappa = kappa.wrapping_add(MLDSA_L as u16);
+        let y_hat: [[i64; MLDSA_N]; MLDSA_L] = std::array::from_fn(|j| ntt(y[j]));
+        let mut w = [[0i64; MLDSA_N]; MLDSA_K];
+        let mut w1_packed = Vec::with_capacity(MLDSA_K * 128);
+        for i in 0..MLDSA_K {
+            let mut acc = [0i64; MLDSA_N];
+            for j in 0..MLDSA_L {
+                acc = poly_add(&acc, &poly_mul_ntt(&a_hat[i][j], &y_hat[j]));
+            }
+            w[i] = inv_ntt(acc);
+            let w1_i = w[i].map(high_bits);
+            w1_packed.extend_from_slice(&simple_bit_pack(4, &w1_i));
+        }
+        let mut c_in = Vec::with_capacity(64 + w1_packed.len());
+        c_in.extend_from_slice(mu);
+        c_in.extend_from_slice(&w1_packed);
+        let c_tilde = shake256_bytes(&c_in, MLDSA_CTILDE_BYTES);
+        let c_hat = ntt(sample_in_ball(&c_tilde));
+        let mut z = [[0i64; MLDSA_N]; MLDSA_L];
+        let mut z_ok = true;
+        for j in 0..MLDSA_L {
+            let cs1 = inv_ntt(poly_mul_ntt(&c_hat, &s1_hat[j]));
+            z[j] = poly_add(&y[j], &cs1);
+            // Branchless-style full scan so coefficient failure position isn't short-circuited
+            let mut max_c = 0i64;
+            for &coef in &z[j] {
+                let c_centered = center_mod_q(coef).abs();
+                if c_centered > max_c {
+                    max_c = c_centered;
+                }
+            }
+            if max_c >= MLDSA_GAMMA1 - MLDSA_BETA {
+                z_ok = false;
+            }
+        }
+        if !z_ok {
+            continue;
+        }
+        let mut r0_ok = true;
+        let mut w_minus_cs2 = [[0i64; MLDSA_N]; MLDSA_K];
+        for i in 0..MLDSA_K {
+            let cs2 = inv_ntt(poly_mul_ntt(&c_hat, &s2_hat[i]));
+            w_minus_cs2[i] = poly_sub(&w[i], &cs2);
+            let r0_norm = w_minus_cs2[i]
+                .iter()
+                .map(|&v| decompose(v).1.abs())
+                .max()
+                .unwrap_or(0);
+            if r0_norm >= MLDSA_GAMMA2 - MLDSA_BETA {
+                r0_ok = false;
+            }
+        }
+        if !r0_ok {
+            continue;
+        }
+        let mut h = [[0u8; MLDSA_N]; MLDSA_K];
+        let mut h_count = 0usize;
+        let mut ct0_ok = true;
+        for i in 0..MLDSA_K {
+            let ct0 = inv_ntt(poly_mul_ntt(&c_hat, &t0_hat[i]));
+            if poly_inf_norm(&ct0) >= MLDSA_GAMMA2 {
+                ct0_ok = false;
+                break;
+            }
+            for idx in 0..MLDSA_N {
+                let neg_ct0 = (MLDSA_Q - ct0[idx]).rem_euclid(MLDSA_Q);
+                let r_plus_ct0 = (w_minus_cs2[i][idx] + ct0[idx]).rem_euclid(MLDSA_Q);
+                let bit = make_hint(neg_ct0, r_plus_ct0);
+                h[i][idx] = bit;
+                h_count += bit as usize;
+            }
+        }
+        if !ct0_ok || h_count > MLDSA_OMEGA {
+            continue;
+        }
+        let mut sig = [0u8; MLDSA65_SIG_BYTES];
+        sig[0..MLDSA_CTILDE_BYTES].copy_from_slice(&c_tilde);
+        let mut soff = MLDSA_CTILDE_BYTES;
+        for j in 0..MLDSA_L {
+            sig[soff..soff + 640].copy_from_slice(&bit_pack_20(&z[j]));
+            soff += 640;
+        }
+        sig[soff..MLDSA65_SIG_BYTES].copy_from_slice(&pack_hint(&h));
+        return sig;
+    }
+}
+
+fn mldsa65_verify_mu(
+    pk: &[u8; MLDSA65_PK_BYTES],
+    mu: &[u8; 64],
+    sig: &[u8; MLDSA65_SIG_BYTES],
+) -> bool {
+    let rho: [u8; 32] = pk[0..32].try_into().unwrap();
+    let mut t1_hat = [[0i64; MLDSA_N]; MLDSA_K];
+    for i in 0..MLDSA_K {
+        let t1_i = simple_bit_unpack(10, &pk[32 + i * 320..32 + (i + 1) * 320])
+            .map(|c| (c << MLDSA_D).rem_euclid(MLDSA_Q));
+        t1_hat[i] = ntt(t1_i);
+    }
+    let c_tilde = &sig[0..MLDSA_CTILDE_BYTES];
+    let mut soff = MLDSA_CTILDE_BYTES;
+    let mut z_hat = [[0i64; MLDSA_N]; MLDSA_L];
+    for j in 0..MLDSA_L {
+        let z_j = bit_unpack_20(&sig[soff..soff + 640]);
+        if poly_inf_norm(&z_j) >= MLDSA_GAMMA1 - MLDSA_BETA {
+            return false;
+        }
+        z_hat[j] = ntt(z_j);
+        soff += 640;
+    }
+    let Some(h) = unpack_hint(&sig[soff..MLDSA65_SIG_BYTES]) else {
+        return false;
+    };
+    let c_hat = ntt(sample_in_ball(c_tilde));
+    let mut w1_packed = Vec::with_capacity(MLDSA_K * 128);
+    for i in 0..MLDSA_K {
+        let mut az = [0i64; MLDSA_N];
+        for j in 0..MLDSA_L {
+            let a_ij = sample_ntt_a(&rho, j as u8, i as u8);
+            az = poly_add(&az, &poly_mul_ntt(&a_ij, &z_hat[j]));
+        }
+        let ct1 = poly_mul_ntt(&c_hat, &t1_hat[i]);
+        let w_approx = inv_ntt(poly_sub(&az, &ct1));
+        let mut w1_i = [0i64; MLDSA_N];
+        for idx in 0..MLDSA_N {
+            w1_i[idx] = use_hint(h[i][idx], w_approx[idx]);
+        }
+        w1_packed.extend_from_slice(&simple_bit_pack(4, &w1_i));
+    }
+    let mut c_in = Vec::with_capacity(64 + w1_packed.len());
+    c_in.extend_from_slice(mu);
+    c_in.extend_from_slice(&w1_packed);
+    let c_tilde_prime = shake256_bytes(&c_in, MLDSA_CTILDE_BYTES);
+    constant_time_eq(c_tilde, &c_tilde_prime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,12 +857,27 @@ mod tests {
         assert_eq!(sig.len(), 3309);
         assert!(mldsa65_verify_internal(&pk, msg, &sig));
 
-        // Tampered message must fail
+        // FIPS 204 Algorithm 2/3 context domain separation
+        let ctx_sig = mldsa65_sign_ctx(&sk, msg, b"korus-kcp-v3", &[0u8; 32]).unwrap();
+        assert!(mldsa65_verify_ctx(&pk, msg, b"korus-kcp-v3", &ctx_sig));
+        assert!(!mldsa65_verify_ctx(&pk, msg, b"wrong-ctx", &ctx_sig));
+        assert!(!mldsa65_verify_ctx(&pk, msg, b"", &ctx_sig));
+
+        // Verify algebraic FIPS 204 invariants: Power2Round & SampleInBall weight = 49
+        for r in (0..MLDSA_Q).step_by(337) {
+            let (r1, r0) = power2round(r);
+            assert_eq!((r1 * (1 << MLDSA_D) + r0).rem_euclid(MLDSA_Q), r);
+            assert!(r0.abs() <= (1 << (MLDSA_D - 1)));
+        }
+        let c = sample_in_ball(&ctx_sig[..MLDSA_CTILDE_BYTES]);
+        let weight = c.iter().filter(|&&v| v == 1 || v == MLDSA_Q - 1).count();
+        assert_eq!(weight, MLDSA_TAU);
+        assert!(c.iter().all(|&v| v == 0 || v == 1 || v == MLDSA_Q - 1));
+
+        // Tampered message & wrong PK & bit-flipped signature must fail
         assert!(!mldsa65_verify_internal(&pk, b"tampered", &sig));
-        // Wrong PK must fail
         let (pk2, _) = mldsa65_keygen_internal(&sha3_256_bytes(b"other-seed"));
         assert!(!mldsa65_verify_internal(&pk2, msg, &sig));
-        // Bit-flipped signature must fail
         sig[100] ^= 0x01;
         assert!(!mldsa65_verify_internal(&pk, msg, &sig));
     }

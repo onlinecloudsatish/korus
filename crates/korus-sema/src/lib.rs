@@ -136,9 +136,121 @@ pub fn check_program(program: &Program) -> Result<SemanticInfo, Vec<SemaError>> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Interval {
+    lo: i128,
+    hi: i128,
+}
+
+impl Interval {
+    const fn top() -> Self {
+        Self {
+            lo: i64::MIN as i128,
+            hi: i64::MAX as i128,
+        }
+    }
+
+    const fn point(v: i128) -> Self {
+        Self { lo: v, hi: v }
+    }
+
+    fn is_empty(self) -> bool {
+        self.lo > self.hi
+    }
+
+    fn meet(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.max(other.lo),
+            hi: self.hi.min(other.hi),
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    fn fits_i64(self) -> bool {
+        self.lo >= i64::MIN as i128 && self.hi <= i64::MAX as i128
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            lo: self.lo.saturating_add(rhs.lo),
+            hi: self.hi.saturating_add(rhs.hi),
+        }
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            lo: self.lo.saturating_sub(rhs.hi),
+            hi: self.hi.saturating_sub(rhs.lo),
+        }
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        let corners = [
+            self.lo.saturating_mul(rhs.lo),
+            self.lo.saturating_mul(rhs.hi),
+            self.hi.saturating_mul(rhs.lo),
+            self.hi.saturating_mul(rhs.hi),
+        ];
+        Self {
+            lo: *corners.iter().min().unwrap_or(&0),
+            hi: *corners.iter().max().unwrap_or(&0),
+        }
+    }
+
+    fn div(self, rhs: Self) -> Self {
+        if rhs.lo <= 0 && rhs.hi >= 0 {
+            return Self::top();
+        }
+        let corners = [
+            self.lo / rhs.lo,
+            self.lo / rhs.hi,
+            self.hi / rhs.lo,
+            self.hi / rhs.hi,
+        ];
+        Self {
+            lo: *corners.iter().min().unwrap_or(&0),
+            hi: *corners.iter().max().unwrap_or(&0),
+        }
+    }
+
+    fn modulo(self, rhs: Self) -> Self {
+        if rhs.lo == 0 && rhs.hi == 0 {
+            return Self::top();
+        }
+        let max_abs = rhs.lo.abs().max(rhs.hi.abs());
+        if max_abs == 0 {
+            return Self::top();
+        }
+        let bound = max_abs - 1;
+        if self.lo >= 0 {
+            Self {
+                lo: 0,
+                hi: self.hi.min(bound),
+            }
+        } else if self.hi <= 0 {
+            Self {
+                lo: self.lo.max(-bound),
+                hi: 0,
+            }
+        } else {
+            Self {
+                lo: -bound,
+                hi: bound,
+            }
+        }
+    }
+}
+
 struct Checker {
     info: SemanticInfo,
     scopes: Vec<HashMap<String, VarBinding>>,
+    intervals: Vec<HashMap<String, Interval>>,
     active_caps: HashSet<String>,
     current_return_type: Type,
     errors: Vec<SemaError>,
@@ -182,6 +294,7 @@ impl Checker {
                 protocols: HashMap::new(),
             },
             scopes: vec![HashMap::new()],
+            intervals: vec![HashMap::new()],
             active_caps: HashSet::new(),
             current_return_type: Type::Unit,
             errors: Vec::new(),
@@ -375,15 +488,30 @@ impl Checker {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.intervals.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.intervals.pop();
     }
 
     fn bind(&mut self, name: String, ty: Type, mutable: bool) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, VarBinding { ty, mutable });
+        }
+    }
+
+    fn bind_interval(&mut self, name: String, iv: Interval) {
+        if let Some(scope) = self.intervals.last_mut() {
+            scope.insert(name, iv);
+        }
+    }
+
+    fn set_interval_narrow(&mut self, name: &str, iv: Interval) {
+        let narrowed = self.lookup_interval(name).map_or(iv, |cur| cur.meet(iv));
+        if let Some(scope) = self.intervals.last_mut() {
+            scope.insert(name.to_string(), narrowed);
         }
     }
 
@@ -394,6 +522,269 @@ impl Checker {
             }
         }
         None
+    }
+
+    fn lookup_interval(&self, name: &str) -> Option<Interval> {
+        for scope in self.intervals.iter().rev() {
+            if let Some(iv) = scope.get(name) {
+                return Some(*iv);
+            }
+        }
+        None
+    }
+
+    fn extract_refinement_interval(&self, ty: &Type) -> Option<Interval> {
+        let Type::Refinement { name, .. } = ty else {
+            return None;
+        };
+        let pred = self.info.refinements.get(name)?;
+        extract_pred_self_interval(&pred.1)
+    }
+
+    fn eval_expr_interval(&self, expr: &Expr) -> Interval {
+        match &expr.kind {
+            ExprKind::Int(n) => Interval::point(*n as i128),
+            ExprKind::Ident(name) => self.lookup_interval(name).unwrap_or_else(Interval::top),
+            ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
+                let iv = self.eval_expr_interval(inner);
+                Interval {
+                    lo: iv.hi.saturating_neg(),
+                    hi: iv.lo.saturating_neg(),
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = self.eval_expr_interval(left);
+                let r = self.eval_expr_interval(right);
+                match op {
+                    BinOp::Add => l.add(r),
+                    BinOp::Sub => l.sub(r),
+                    BinOp::Mul => l.mul(r),
+                    BinOp::Div => l.div(r),
+                    BinOp::Mod => l.modulo(r),
+                    _ => Interval::top(),
+                }
+            }
+            ExprKind::If { then_block, else_block, .. } => {
+                let t = then_block
+                    .tail
+                    .as_ref()
+                    .map(|e| self.eval_expr_interval(e))
+                    .unwrap_or_else(Interval::top);
+                if let Some(eb) = else_block {
+                    let f = eb
+                        .tail
+                        .as_ref()
+                        .map(|e| self.eval_expr_interval(e))
+                        .unwrap_or_else(Interval::top);
+                    t.join(f)
+                } else {
+                    t
+                }
+            }
+            _ => Interval::top(),
+        }
+    }
+
+    fn check_expr_overflow_free(&self, expr: &Expr) -> Result<(), String> {
+        match &expr.kind {
+            ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
+                self.check_expr_overflow_free(inner)?;
+                let iv = self.eval_expr_interval(expr);
+                if !iv.fits_i64() {
+                    return Err(format!("negation interval [{}, {}] may overflow i64", iv.lo, iv.hi));
+                }
+                Ok(())
+            }
+            ExprKind::Binary { op, left, right } => {
+                self.check_expr_overflow_free(left)?;
+                self.check_expr_overflow_free(right)?;
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                        let iv = self.eval_expr_interval(expr);
+                        if !iv.fits_i64() {
+                            return Err(format!(
+                                "arithmetic interval [{}, {}] may overflow i64",
+                                iv.lo, iv.hi
+                            ));
+                        }
+                    }
+                    BinOp::Div | BinOp::Mod => {
+                        let r = self.eval_expr_interval(right);
+                        if r.lo <= 0 && r.hi >= 0 {
+                            return Err(format!(
+                                "divisor interval [{}, {}] includes zero",
+                                r.lo, r.hi
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    self.check_expr_overflow_free(a)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn refine_intervals_for_cond(&mut self, cond: &Expr, branch_true: bool) {
+        match &cond.kind {
+            ExprKind::Unary { op: UnaryOp::Not, expr: inner } => {
+                self.refine_intervals_for_cond(inner, !branch_true);
+            }
+            ExprKind::Binary { op: BinOp::And, left, right } if branch_true => {
+                self.refine_intervals_for_cond(left, true);
+                self.refine_intervals_for_cond(right, true);
+            }
+            ExprKind::Binary { op: BinOp::Or, left, right } if !branch_true => {
+                self.refine_intervals_for_cond(left, false);
+                self.refine_intervals_for_cond(right, false);
+            }
+            ExprKind::Binary { op, left, right } => {
+                let effective = if branch_true {
+                    *op
+                } else {
+                    match op {
+                        BinOp::Ge => BinOp::Lt,
+                        BinOp::Gt => BinOp::Le,
+                        BinOp::Le => BinOp::Gt,
+                        BinOp::Lt => BinOp::Ge,
+                        BinOp::Eq => BinOp::Ne,
+                        BinOp::Ne => BinOp::Eq,
+                        _ => return,
+                    }
+                };
+                if let ExprKind::Ident(var) = &left.kind {
+                    let r = self.eval_expr_interval(right);
+                    let cur = self.lookup_interval(var).unwrap_or_else(Interval::top);
+                    let narrowed = match effective {
+                        BinOp::Ge => cur.meet(Interval { lo: r.lo, hi: i64::MAX as i128 }),
+                        BinOp::Gt => cur.meet(Interval { lo: r.lo.saturating_add(1), hi: i64::MAX as i128 }),
+                        BinOp::Le => cur.meet(Interval { lo: i64::MIN as i128, hi: r.hi }),
+                        BinOp::Lt => cur.meet(Interval { lo: i64::MIN as i128, hi: r.hi.saturating_sub(1) }),
+                        BinOp::Eq => cur.meet(r),
+                        BinOp::Ne if r.lo == r.hi => {
+                            if cur.lo == r.lo {
+                                Interval { lo: cur.lo.saturating_add(1), hi: cur.hi }
+                            } else if cur.hi == r.hi {
+                                Interval { lo: cur.lo, hi: cur.hi.saturating_sub(1) }
+                            } else {
+                                cur
+                            }
+                        }
+                        _ => cur,
+                    };
+                    self.set_interval_narrow(var, narrowed);
+                } else if let ExprKind::Ident(var) = &right.kind {
+                    let l = self.eval_expr_interval(left);
+                    let cur = self.lookup_interval(var).unwrap_or_else(Interval::top);
+                    let narrowed = match effective {
+                        BinOp::Le => cur.meet(Interval { lo: l.lo, hi: i64::MAX as i128 }),
+                        BinOp::Lt => cur.meet(Interval { lo: l.lo.saturating_add(1), hi: i64::MAX as i128 }),
+                        BinOp::Ge => cur.meet(Interval { lo: i64::MIN as i128, hi: l.hi }),
+                        BinOp::Gt => cur.meet(Interval { lo: i64::MIN as i128, hi: l.hi.saturating_sub(1) }),
+                        BinOp::Eq => cur.meet(l),
+                        _ => cur,
+                    };
+                    self.set_interval_narrow(var, narrowed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn prove_bool_expr(&self, expr: &Expr) -> Result<(), String> {
+        self.check_expr_overflow_free(expr)?;
+        match &expr.kind {
+            ExprKind::Bool(true) => Ok(()),
+            ExprKind::Bool(false) => Err("literal `false` is statically invalid".into()),
+            ExprKind::Unary { op: UnaryOp::Not, expr: inner } => {
+                if self.disprove_bool_expr(inner) {
+                    Ok(())
+                } else {
+                    Err("negated predicate could not be statically proven".into())
+                }
+            }
+            ExprKind::Binary { op: BinOp::And, left, right } => {
+                self.prove_bool_expr(left)?;
+                self.prove_bool_expr(right)
+            }
+            ExprKind::Binary { op: BinOp::Or, left, right } => {
+                if self.prove_bool_expr(left).is_ok() || self.prove_bool_expr(right).is_ok() {
+                    Ok(())
+                } else {
+                    Err("neither disjunct could be statically proven".into())
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = self.eval_expr_interval(left);
+                let r = self.eval_expr_interval(right);
+                let proven = match op {
+                    BinOp::Ge => l.lo >= r.hi,
+                    BinOp::Gt => l.lo > r.hi,
+                    BinOp::Le => l.hi <= r.lo,
+                    BinOp::Lt => l.hi < r.lo,
+                    BinOp::Eq => l.lo == l.hi && r.lo == r.hi && l.lo == r.lo,
+                    BinOp::Ne => l.hi < r.lo || r.hi < l.lo,
+                    _ => false,
+                };
+                if proven {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "symbolic intervals [{}, {}] vs [{}, {}] do not satisfy proof",
+                        l.lo, l.hi, r.lo, r.hi
+                    ))
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    if let ExprKind::Ident(m) = &object.kind {
+                        if m == "Verify" && field == "interval_safe" && args.len() == 4 {
+                            let vmin = self.eval_expr_interval(&args[0]);
+                            let vmax = self.eval_expr_interval(&args[1]);
+                            let lo = self.eval_expr_interval(&args[2]);
+                            let hi = self.eval_expr_interval(&args[3]);
+                            if vmin.lo <= vmax.hi && vmin.lo >= lo.hi && vmax.hi <= hi.lo {
+                                return Ok(());
+                            }
+                            return Err(format!(
+                                "interval [{}, {}] exceeds bounds [{}, {}]",
+                                vmin.lo, vmax.hi, lo.hi, hi.lo
+                            ));
+                        }
+                    }
+                }
+                Err("expression could not be statically proven by interval solver".into())
+            }
+            _ => Err("expression could not be statically proven by interval solver".into()),
+        }
+    }
+
+    fn disprove_bool_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Bool(b) => !b,
+            ExprKind::Binary { op, left, right } => {
+                let l = self.eval_expr_interval(left);
+                let r = self.eval_expr_interval(right);
+                match op {
+                    BinOp::Ge => l.hi < r.lo,
+                    BinOp::Gt => l.hi <= r.lo,
+                    BinOp::Le => l.lo > r.hi,
+                    BinOp::Lt => l.lo >= r.hi,
+                    BinOp::Eq => l.hi < r.lo || r.hi < l.lo,
+                    BinOp::Ne => l.lo == l.hi && r.lo == r.hi && l.lo == r.lo,
+                    BinOp::And => self.disprove_bool_expr(left) || self.disprove_bool_expr(right),
+                    BinOp::Or => self.disprove_bool_expr(left) && self.disprove_bool_expr(right),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     fn require_capability(&mut self, cap: &str, span: Span) {
@@ -491,6 +882,11 @@ impl Checker {
 
         for p in &f.params {
             let pty = self.resolve_type(&p.ty);
+            if let Some(iv) = self.extract_refinement_interval(&pty) {
+                self.bind_interval(p.name.clone(), iv);
+            } else if matches!(pty.unwrap_refinement(), Type::Int) {
+                self.bind_interval(p.name.clone(), Interval::top());
+            }
             self.bind(p.name.clone(), pty, false);
         }
         let body_ty = self.check_block(&f.body);
@@ -533,6 +929,9 @@ impl Checker {
             self.push_scope();
             for p in &h.params {
                 let ty = self.resolve_type(&p.ty);
+                if let Some(iv) = self.extract_refinement_interval(&ty) {
+                    self.bind_interval(p.name.clone(), iv);
+                }
                 self.bind(p.name.clone(), ty, false);
             }
             let expected = h
@@ -580,6 +979,7 @@ impl Checker {
                 span,
             } => {
                 let vty = self.check_expr(value);
+                let val_iv = self.eval_expr_interval(value);
                 let final_ty = if let Some(te) = ty {
                     let declared = self.resolve_type(te);
                     if !vty.is_compatible(&declared) {
@@ -598,13 +998,33 @@ impl Checker {
                 } else {
                     vty
                 };
+                let bound_iv = if let Some(ref_iv) = self.extract_refinement_interval(&final_ty) {
+                    let met = val_iv.meet(ref_iv);
+                    if met.is_empty() && !matches!(value.kind, ExprKind::Int(_)) {
+                        self.err(
+                            *span,
+                            format!(
+                                "refinement on `{name}` violated: value interval [{}, {}] outside [{}, {}]",
+                                val_iv.lo, val_iv.hi, ref_iv.lo, ref_iv.hi
+                            ),
+                        );
+                        ref_iv
+                    } else if val_iv.fits_i64() && (val_iv.lo > ref_iv.lo || val_iv.hi < ref_iv.hi) {
+                        met
+                    } else {
+                        ref_iv
+                    }
+                } else {
+                    val_iv
+                };
                 self.bind(name.clone(), final_ty, *mutable);
+                self.bind_interval(name.clone(), bound_iv);
             }
             Stmt::Assign {
                 target,
+                op,
                 value,
                 span,
-                ..
             } => {
                 if let ExprKind::Ident(name) = &target.kind {
                     if let Some(b) = self.lookup(name).cloned() {
@@ -618,6 +1038,14 @@ impl Checker {
                                 format!("cannot assign {:?} to `{name}` of type {:?}", vty, b.ty),
                             );
                         }
+                        let cur_iv = self.lookup_interval(name).unwrap_or_else(Interval::top);
+                        let val_iv = self.eval_expr_interval(value);
+                        let next_iv = match op {
+                            AssignOp::Assign => val_iv,
+                            AssignOp::AddAssign => cur_iv.add(val_iv),
+                            AssignOp::SubAssign => cur_iv.sub(val_iv),
+                        };
+                        self.bind_interval(name.clone(), next_iv);
                     } else {
                         self.err(*span, format!("undefined variable `{name}`"));
                     }
@@ -651,6 +1079,17 @@ impl Checker {
                 };
                 self.push_scope();
                 self.bind(var.clone(), elem_ty, false);
+                if let ExprKind::Binary { op: BinOp::Range, left, right } = &iter.kind {
+                    let l = self.eval_expr_interval(left);
+                    let r = self.eval_expr_interval(right);
+                    self.bind_interval(
+                        var.clone(),
+                        Interval {
+                            lo: l.lo,
+                            hi: r.hi.saturating_sub(1),
+                        },
+                    );
+                }
                 self.check_block(body);
                 self.pop_scope();
             }
@@ -677,6 +1116,7 @@ impl Checker {
                 if !cty.is_compatible(&Type::Bool) {
                     self.err(*span, format!("contract/assert condition expects Bool, got {:?}", cty));
                 }
+                self.refine_intervals_for_cond(cond, true);
                 if let Some(m) = message {
                     self.check_expr(m);
                 }
@@ -798,6 +1238,7 @@ impl Checker {
                         | "MlKem768"
                         | "MlDsa65"
                         | "Receipt"
+                        | "Verify"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -888,6 +1329,15 @@ impl Checker {
                 }
                 let lty = self.check_expr(left);
                 let rty = self.check_expr(right);
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    let r_iv = self.eval_expr_interval(right);
+                    if r_iv.lo == 0 && r_iv.hi == 0 {
+                        self.err(
+                            right.span,
+                            "division by zero: divisor proven statically equal to 0",
+                        );
+                    }
+                }
                 match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                         if *op == BinOp::Add
@@ -918,6 +1368,16 @@ impl Checker {
                             if let Some(variants) = self.info.enums.get(mod_name) {
                                 if variants.contains_key(field) {
                                     return Type::Enum(mod_name.clone());
+                                }
+                            }
+                            if mod_name == "Verify" && field == "prove" {
+                                if let Some(cond_expr) = args.first() {
+                                    if let Err(reason) = self.prove_bool_expr(cond_expr) {
+                                        self.err(
+                                            expr.span,
+                                            format!("Verify.prove failed: {reason}"),
+                                        );
+                                    }
                                 }
                             }
                             return self.check_builtin_module_call(mod_name, field, &arg_tys, expr.span);
@@ -972,9 +1432,15 @@ impl Checker {
                 if !cty.is_compatible(&Type::Bool) {
                     self.err(cond.span, format!("`if` condition must be Bool, got {:?}", cty));
                 }
+                self.push_scope();
+                self.refine_intervals_for_cond(cond, true);
                 let t1 = self.check_block(then_block);
+                self.pop_scope();
                 if let Some(eb) = else_block {
+                    self.push_scope();
+                    self.refine_intervals_for_cond(cond, false);
                     let _t2 = self.check_block(eb);
+                    self.pop_scope();
                     t1
                 } else {
                     Type::Unit
@@ -1490,11 +1956,67 @@ impl Checker {
                 Type::Str
             }
             ("Trace", "Ledger") => Type::Any,
+            ("Verify", "prove") => {
+                if args.is_empty() {
+                    self.err(span, "Verify.prove requires 1 boolean invariant expression");
+                }
+                Type::Bool
+            }
+            ("Verify", "interval_safe") => {
+                if args.len() != 4 {
+                    self.err(span, "Verify.interval_safe requires 4 Int arguments (vmin, vmax, lo, hi)");
+                }
+                Type::Bool
+            }
             _ => {
                 self.err(span, format!("unknown capability call `{module}.{method}`"));
                 Type::Any
             }
         }
+    }
+}
+
+fn extract_pred_self_interval(expr: &Expr) -> Option<Interval> {
+    match &expr.kind {
+        ExprKind::Binary { op: BinOp::And, left, right } => {
+            let l = extract_pred_self_interval(left);
+            let r = extract_pred_self_interval(right);
+            match (l, r) {
+                (Some(a), Some(b)) => Some(a.meet(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            if matches!(left.kind, ExprKind::SelfRef) {
+                if let Some(c) = eval_int_expr(right, 0) {
+                    let v = c as i128;
+                    return match op {
+                        BinOp::Ge => Some(Interval { lo: v, hi: i64::MAX as i128 }),
+                        BinOp::Gt => Some(Interval { lo: v.saturating_add(1), hi: i64::MAX as i128 }),
+                        BinOp::Le => Some(Interval { lo: i64::MIN as i128, hi: v }),
+                        BinOp::Lt => Some(Interval { lo: i64::MIN as i128, hi: v.saturating_sub(1) }),
+                        BinOp::Eq => Some(Interval::point(v)),
+                        _ => None,
+                    };
+                }
+            }
+            if matches!(right.kind, ExprKind::SelfRef) {
+                if let Some(c) = eval_int_expr(left, 0) {
+                    let v = c as i128;
+                    return match op {
+                        BinOp::Le => Some(Interval { lo: v, hi: i64::MAX as i128 }),
+                        BinOp::Lt => Some(Interval { lo: v.saturating_add(1), hi: i64::MAX as i128 }),
+                        BinOp::Ge => Some(Interval { lo: i64::MIN as i128, hi: v }),
+                        BinOp::Gt => Some(Interval { lo: i64::MIN as i128, hi: v.saturating_sub(1) }),
+                        BinOp::Eq => Some(Interval::point(v)),
+                        _ => None,
+                    };
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -1581,5 +2103,51 @@ mod tests {
         let prog = Parser::from_source(src).unwrap();
         let errs = check_program(&prog).unwrap_err();
         assert!(errs[0].message.contains("refinement `Confidence` violated"));
+    }
+
+    #[test]
+    fn verify_prove_accepts_refinement_and_branch_narrowing() {
+        let src = r#"
+            type Confidence = Int where self >= 0 && self <= 100
+            fn ok(c: Confidence, raw: Int) -> Bool {
+                let scaled = c * 2
+                let p1 = Verify.prove(scaled >= 0 && scaled <= 200)
+                if raw >= 10 && raw <= 20 {
+                    Verify.prove(Verify.interval_safe(raw + 1, raw + 5, 11, 25))
+                } else {
+                    p1
+                }
+            }
+        "#;
+        let prog = Parser::from_source(src).unwrap();
+        assert!(check_program(&prog).is_ok(), "unexpected errors: {:?}", check_program(&prog).err());
+    }
+
+    #[test]
+    fn verify_prove_rejects_unprovable_and_overflow() {
+        let src = r#"
+            type Confidence = Int where self >= 0 && self <= 100
+            fn bad(c: Confidence, x: Int) -> Bool {
+                let p1 = Verify.prove(c <= 50)
+                let p2 = Verify.prove(x + 1 > x)
+                p1 && p2
+            }
+        "#;
+        let prog = Parser::from_source(src).unwrap();
+        let errs = check_program(&prog).unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("Verify.prove failed")));
+    }
+
+    #[test]
+    fn verify_rejects_proven_div_by_zero() {
+        let src = r#"
+            fn bad(x: Int) -> Int {
+                let z = 5 - 5
+                x / z
+            }
+        "#;
+        let prog = Parser::from_source(src).unwrap();
+        let errs = check_program(&prog).unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("division by zero")));
     }
 }

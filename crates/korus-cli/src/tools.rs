@@ -12,13 +12,45 @@ use std::process::Command;
 // 1. Native C99 AOT Compiler (`korus compile <file.kor> [--out BIN] [--emit-c FILE.c]`)
 // ============================================================================
 
-fn map_c_type(t: Option<&TypeExpr>) -> &'static str {
-    match t.map(|x| x.name.as_str()) {
-        Some("Int") => "long long",
-        Some("Float") => "double",
-        Some("Bool") => "int",
-        Some("Str") => "const char*",
-        _ => "long long",
+struct CGenCtx {
+    aliases: BTreeMap<String, String>,
+    structs: BTreeSet<String>,
+    str_vars: BTreeSet<String>,
+    uses_sha256: bool,
+    uses_guard: bool,
+}
+
+impl CGenCtx {
+    fn resolve_c_type(&self, t: Option<&TypeExpr>) -> String {
+        let Some(te) = t else {
+            return "long long".into();
+        };
+        let base = self.aliases.get(&te.name).map(|s| s.as_str()).unwrap_or(&te.name);
+        match base {
+            "Int" => "long long".into(),
+            "Float" => "double".into(),
+            "Bool" => "int".into(),
+            "Str" => "const char*".into(),
+            other if self.structs.contains(other) => other.to_string(),
+            _ => "long long".into(),
+        }
+    }
+
+    fn is_str_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Str(_) | ExprKind::InterpStr(_) => true,
+            ExprKind::Ident(n) => self.str_vars.contains(n),
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    if let ExprKind::Ident(m) = &object.kind {
+                        return (m == "Crypto" && field == "sha256")
+                            || (m == "Sanitize" && field == "path");
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -39,23 +71,42 @@ fn c_escape(s: &str) -> String {
     out
 }
 
-fn lower_expr_to_c(e: &Expr) -> Result<String, String> {
+fn lower_expr_to_c(e: &Expr, ctx: &mut CGenCtx) -> Result<String, String> {
     match &e.kind {
         ExprKind::Int(n) => Ok(format!("{n}LL")),
         ExprKind::Float(f) => Ok(format!("{f}")),
         ExprKind::Bool(b) => Ok(if *b { "1".into() } else { "0".into() }),
         ExprKind::Str(s) => Ok(c_escape(s)),
         ExprKind::Ident(n) => Ok(n.clone()),
+        ExprKind::StructInit { name, fields } => {
+            if !ctx.structs.contains(name) {
+                return Err(format!("unknown struct `{name}` in C99 backend"));
+            }
+            let mut inits = Vec::with_capacity(fields.len());
+            for f in fields {
+                inits.push(format!(".{} = {}", f.name, lower_expr_to_c(&f.value, ctx)?));
+            }
+            Ok(format!("(({name}){{ {} }})", inits.join(", ")))
+        }
+        ExprKind::Field { object, field } => {
+            let obj = lower_expr_to_c(object, ctx)?;
+            Ok(format!("({obj}).{field}"))
+        }
         ExprKind::Unary { op, expr } => {
-            let inner = lower_expr_to_c(expr)?;
+            let inner = lower_expr_to_c(expr, ctx)?;
             match op {
                 UnaryOp::Neg => Ok(format!("(-({inner}))")),
                 UnaryOp::Not => Ok(format!("(!({inner}))")),
             }
         }
         ExprKind::Binary { op, left, right } => {
-            let l = lower_expr_to_c(left)?;
-            let r = lower_expr_to_c(right)?;
+            let str_cmp = ctx.is_str_expr(left) || ctx.is_str_expr(right);
+            let l = lower_expr_to_c(left, ctx)?;
+            let r = lower_expr_to_c(right, ctx)?;
+            if str_cmp && matches!(op, BinOp::Eq | BinOp::Ne) {
+                let cmp = if matches!(op, BinOp::Eq) { "== 0" } else { "!= 0" };
+                return Ok(format!("(strcmp(({l}), ({r})) {cmp})"));
+            }
             let sym = match op {
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
@@ -75,48 +126,116 @@ fn lower_expr_to_c(e: &Expr) -> Result<String, String> {
             Ok(format!("(({l}) {sym} ({r}))"))
         }
         ExprKind::Call { callee, args } => {
+            if let ExprKind::Field { object, field } = &callee.kind {
+                if let ExprKind::Ident(mod_name) = &object.kind {
+                    match (mod_name.as_str(), field.as_str()) {
+                        ("Crypto", "constant_time_eq") => {
+                            ctx.uses_guard = true;
+                            let a = lower_expr_to_c(args.first().ok_or("missing arg")?, ctx)?;
+                            let b = lower_expr_to_c(args.get(1).ok_or("missing arg")?, ctx)?;
+                            return Ok(format!("korus_ct_eq(({a}), ({b}))"));
+                        }
+                        ("Crypto", "sha256") => {
+                            ctx.uses_sha256 = true;
+                            let a = lower_expr_to_c(args.first().ok_or("missing arg")?, ctx)?;
+                            return Ok(format!("korus_sha256_hex(({a}))"));
+                        }
+                        ("Guard", "no_sqli") => {
+                            ctx.uses_guard = true;
+                            let a = lower_expr_to_c(args.first().ok_or("missing arg")?, ctx)?;
+                            return Ok(format!("korus_guard_no_sqli(({a}))"));
+                        }
+                        ("Guard", "no_cmdi") => {
+                            ctx.uses_guard = true;
+                            let a = lower_expr_to_c(args.first().ok_or("missing arg")?, ctx)?;
+                            return Ok(format!("korus_guard_no_cmdi(({a}))"));
+                        }
+                        ("Verify", "prove") => {
+                            let a = lower_expr_to_c(args.first().ok_or("missing arg")?, ctx)?;
+                            return Ok(format!("(!!({a}))"));
+                        }
+                        ("Verify", "interval_safe") => {
+                            let vmin = lower_expr_to_c(args.first().ok_or("missing arg")?, ctx)?;
+                            let vmax = lower_expr_to_c(args.get(1).ok_or("missing arg")?, ctx)?;
+                            let lo = lower_expr_to_c(args.get(2).ok_or("missing arg")?, ctx)?;
+                            let hi = lower_expr_to_c(args.get(3).ok_or("missing arg")?, ctx)?;
+                            return Ok(format!("((({vmin}) >= ({lo})) && (({vmax}) <= ({hi})))"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if let ExprKind::Ident(fname) = &callee.kind {
                 if fname == "println" || fname == "print" {
-                    let arg = args.first().map(lower_expr_to_c).transpose()?.unwrap_or_else(|| "\"\"".into());
-                    let fmt = if fname == "println" {
-                        if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Str(_))) {
-                            "printf(\"%s\\n\", "
-                        } else {
-                            "printf(\"%lld\\n\", (long long)("
-                        }
-                    } else if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Str(_))) {
-                        "printf(\"%s\", "
-                    } else {
-                        "printf(\"%lld\", (long long)("
+                    let is_s = args.first().is_some_and(|a| ctx.is_str_expr(a));
+                    let arg = args.first().map(|a| lower_expr_to_c(a, ctx)).transpose()?.unwrap_or_else(|| "\"\"".into());
+                    let fmt = match (fname.as_str(), is_s) {
+                        ("println", true) => "printf(\"%s\\n\", ",
+                        ("println", false) => "printf(\"%lld\\n\", (long long)(",
+                        (_, true) => "printf(\"%s\", ",
+                        (_, false) => "printf(\"%lld\", (long long)(",
                     };
-                    let suffix = if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Str(_))) {
-                        ")"
-                    } else {
-                        "))"
-                    };
+                    let suffix = if is_s { ")" } else { "))" };
                     return Ok(format!("{fmt}{arg}{suffix}"));
                 }
-                let lowered_args: Result<Vec<String>, String> = args.iter().map(lower_expr_to_c).collect();
+                if fname == "contains" {
+                    let h = lower_expr_to_c(args.first().ok_or("contains needs 2 args")?, ctx)?;
+                    let n = lower_expr_to_c(args.get(1).ok_or("contains needs 2 args")?, ctx)?;
+                    return Ok(format!("(strstr(({h}), ({n})) != NULL)"));
+                }
+                if fname == "len" {
+                    let a = lower_expr_to_c(args.first().ok_or("len needs 1 arg")?, ctx)?;
+                    return Ok(format!("((long long)strlen(({a})))"));
+                }
+                let lowered_args: Result<Vec<String>, String> =
+                    args.iter().map(|a| lower_expr_to_c(a, ctx)).collect();
                 return Ok(format!("{fname}({})", lowered_args?.join(", ")));
             }
             Err("unsupported indirect call in C99 backend".into())
+        }
+        ExprKind::If { cond, then_block, else_block }
+            if then_block.stmts.is_empty()
+                && else_block.as_ref().is_some_and(|eb| eb.stmts.is_empty()) =>
+        {
+            if let (Some(t), Some(eb)) = (&then_block.tail, &else_block) {
+                if let Some(el) = &eb.tail {
+                    return Ok(format!(
+                        "(({}) ? ({}) : ({}))",
+                        lower_expr_to_c(cond, ctx)?,
+                        lower_expr_to_c(t, ctx)?,
+                        lower_expr_to_c(el, ctx)?
+                    ));
+                }
+            }
+            Err("unsupported block-if expression in C99 backend".into())
         }
         _ => Err("unsupported expression in C99 backend (use VM `korus run` for dynamic orchestration)".into()),
     }
 }
 
-fn lower_block_to_c(b: &Block, out: &mut String, indent: usize, ret_expr: bool) -> Result<(), String> {
+fn lower_block_to_c(
+    b: &Block,
+    out: &mut String,
+    indent: usize,
+    ret_expr: bool,
+    ctx: &mut CGenCtx,
+) -> Result<(), String> {
     let pad = "    ".repeat(indent);
     for st in &b.stmts {
         match st {
             Stmt::Let { name, ty, value, .. } => {
-                let cty = match (&value.kind, ty.as_ref().map(|t| t.name.as_str())) {
-                    (_, Some(t)) => map_c_type(Some(&TypeExpr { name: t.to_string(), args: vec![], span: value.span })),
-                    (ExprKind::Str(_), _) => "const char*",
-                    (ExprKind::Float(_), _) => "double",
-                    _ => "long long",
+                let cty = match (&value.kind, ty.as_ref()) {
+                    (_, Some(t)) => ctx.resolve_c_type(Some(t)),
+                    (ExprKind::Str(_), _) => "const char*".into(),
+                    (ExprKind::Float(_), _) => "double".into(),
+                    (ExprKind::StructInit { name: sname, .. }, _) => sname.clone(),
+                    _ if ctx.is_str_expr(value) => "const char*".into(),
+                    _ => "long long".into(),
                 };
-                out.push_str(&format!("{pad}{cty} {name} = {};\n", lower_expr_to_c(value)?));
+                if cty == "const char*" {
+                    ctx.str_vars.insert(name.clone());
+                }
+                out.push_str(&format!("{pad}{cty} {name} = {};\n", lower_expr_to_c(value, ctx)?));
             }
             Stmt::Assign { target, op, value, .. } => {
                 if let ExprKind::Ident(name) = &target.kind {
@@ -125,20 +244,28 @@ fn lower_block_to_c(b: &Block, out: &mut String, indent: usize, ret_expr: bool) 
                         AssignOp::AddAssign => "+=",
                         AssignOp::SubAssign => "-=",
                     };
-                    out.push_str(&format!("{pad}{name} {cop} {};\n", lower_expr_to_c(value)?));
+                    out.push_str(&format!("{pad}{name} {cop} {};\n", lower_expr_to_c(value, ctx)?));
+                } else if let ExprKind::Field { object, field } = &target.kind {
+                    let cop = match op {
+                        AssignOp::Assign => "=",
+                        AssignOp::AddAssign => "+=",
+                        AssignOp::SubAssign => "-=",
+                    };
+                    let obj = lower_expr_to_c(object, ctx)?;
+                    out.push_str(&format!("{pad}({obj}).{field} {cop} {};\n", lower_expr_to_c(value, ctx)?));
                 }
             }
             Stmt::While { cond, body, .. } => {
-                out.push_str(&format!("{pad}while ({}) {{\n", lower_expr_to_c(cond)?));
-                lower_block_to_c(body, out, indent + 1, false)?;
+                out.push_str(&format!("{pad}while ({}) {{\n", lower_expr_to_c(cond, ctx)?));
+                lower_block_to_c(body, out, indent + 1, false, ctx)?;
                 out.push_str(&format!("{pad}}}\n"));
             }
             Stmt::For { var, iter, body, .. } => {
                 if let ExprKind::Binary { op: BinOp::Range, left, right } = &iter.kind {
-                    let s = lower_expr_to_c(left)?;
-                    let e = lower_expr_to_c(right)?;
+                    let s = lower_expr_to_c(left, ctx)?;
+                    let e = lower_expr_to_c(right, ctx)?;
                     out.push_str(&format!("{pad}for (long long {var} = {s}; {var} < {e}; {var}++) {{\n"));
-                    lower_block_to_c(body, out, indent + 1, false)?;
+                    lower_block_to_c(body, out, indent + 1, false, ctx)?;
                     out.push_str(&format!("{pad}}}\n"));
                 } else {
                     return Err("C99 `for` only supports integer ranges `a..b`".into());
@@ -146,7 +273,7 @@ fn lower_block_to_c(b: &Block, out: &mut String, indent: usize, ret_expr: bool) 
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    out.push_str(&format!("{pad}return {};\n", lower_expr_to_c(v)?));
+                    out.push_str(&format!("{pad}return {};\n", lower_expr_to_c(v, ctx)?));
                 } else {
                     out.push_str(&format!("{pad}return 0;\n"));
                 }
@@ -154,78 +281,206 @@ fn lower_block_to_c(b: &Block, out: &mut String, indent: usize, ret_expr: bool) 
             Stmt::Assert { cond, .. } | Stmt::Require { cond, .. } | Stmt::Ensure { cond, .. } => {
                 out.push_str(&format!(
                     "{pad}if (!({})) {{ fprintf(stderr, \"korus contract violated\\n\"); exit(1); }}\n",
-                    lower_expr_to_c(cond)?
+                    lower_expr_to_c(cond, ctx)?
                 ));
             }
             Stmt::Expr { expr, .. } => {
-                out.push_str(&format!("{pad}{};\n", lower_expr_to_c(expr)?));
+                out.push_str(&format!("{pad}{};\n", lower_expr_to_c(expr, ctx)?));
             }
         }
     }
     if let Some(tail) = &b.tail {
         if let ExprKind::If { cond, then_block, else_block } = &tail.kind {
-            out.push_str(&format!("{pad}if ({}) {{\n", lower_expr_to_c(cond)?));
-            lower_block_to_c(then_block, out, indent + 1, ret_expr)?;
+            out.push_str(&format!("{pad}if ({}) {{\n", lower_expr_to_c(cond, ctx)?));
+            lower_block_to_c(then_block, out, indent + 1, ret_expr, ctx)?;
             if let Some(eb) = else_block {
                 out.push_str(&format!("{pad}}} else {{\n"));
-                lower_block_to_c(eb, out, indent + 1, ret_expr)?;
+                lower_block_to_c(eb, out, indent + 1, ret_expr, ctx)?;
             }
             out.push_str(&format!("{pad}}}\n"));
         } else if ret_expr {
-            out.push_str(&format!("{pad}return {};\n", lower_expr_to_c(tail)?));
+            out.push_str(&format!("{pad}return {};\n", lower_expr_to_c(tail, ctx)?));
         } else {
-            out.push_str(&format!("{pad}{};\n", lower_expr_to_c(tail)?));
+            out.push_str(&format!("{pad}{};\n", lower_expr_to_c(tail, ctx)?));
         }
     }
     Ok(())
 }
 
-pub fn transpile_program_to_c(prog: &Program) -> Result<String, String> {
-    let mut c = String::from(
-        "/* Generated by Korus Native C99 Compiler */\n\
-         #include <stdio.h>\n\
-         #include <stdlib.h>\n\n",
-    );
-    let mut main_ret_ty: Option<String> = None;
+const C_GUARD_HELPERS: &str = r#"
+static int korus_ct_eq(const char* a, const char* b) {
+    size_t la = strlen(a), lb = strlen(b);
+    size_t maxl = la > lb ? la : lb;
+    unsigned char diff = (la != lb) ? 1 : 0;
+    for (size_t i = 0; i < maxl; i++) {
+        unsigned char ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+static int korus_guard_no_sqli(const char* s) {
+    return strstr(s, "' OR") == NULL && strstr(s, "' or") == NULL
+        && strstr(s, "--") == NULL && strstr(s, "; DROP") == NULL && strstr(s, "; drop") == NULL;
+}
+static int korus_guard_no_cmdi(const char* s) {
+    return strchr(s, ';') == NULL && strchr(s, '|') == NULL
+        && strchr(s, '&') == NULL && strchr(s, '`') == NULL && strstr(s, "$(") == NULL;
+}
+"#;
 
+const C_SHA256_HELPER: &str = r#"
+static const char* korus_sha256_hex(const char* msg) {
+    static const unsigned int K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    unsigned int h[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t len = strlen(msg);
+    size_t padded = ((len + 9 + 63) / 64) * 64;
+    unsigned char* buf = (unsigned char*)calloc(1, padded);
+    memcpy(buf, msg, len);
+    buf[len] = 0x80u;
+    unsigned long long bitlen = (unsigned long long)len * 8ULL;
+    for (int i = 0; i < 8; i++) buf[padded - 1 - i] = (unsigned char)(bitlen >> (8 * i));
+    for (size_t off = 0; off < padded; off += 64) {
+        unsigned int w[64];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((unsigned int)buf[off + 4*i] << 24) | ((unsigned int)buf[off + 4*i + 1] << 16)
+                 | ((unsigned int)buf[off + 4*i + 2] << 8) | (unsigned int)buf[off + 4*i + 3];
+        }
+        for (int i = 16; i < 64; i++) {
+            unsigned int s0 = ((w[i-15] >> 7) | (w[i-15] << 25)) ^ ((w[i-15] >> 18) | (w[i-15] << 14)) ^ (w[i-15] >> 3);
+            unsigned int s1 = ((w[i-2] >> 17) | (w[i-2] << 15)) ^ ((w[i-2] >> 19) | (w[i-2] << 13)) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        unsigned int a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+        for (int i = 0; i < 64; i++) {
+            unsigned int S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+            unsigned int ch = (e & f) ^ ((~e) & g);
+            unsigned int t1 = hh + S1 + ch + K[i] + w[i];
+            unsigned int S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+            unsigned int maj = (a & b) ^ (a & c) ^ (b & c);
+            unsigned int t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    free(buf);
+    char* hex = (char*)malloc(65);
+    static const char H[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 8; j++) {
+            hex[i*8 + j] = H[(h[i] >> ((7 - j) * 4)) & 0xf];
+        }
+    }
+    hex[64] = '\0';
+    return hex;
+}
+"#;
+
+pub fn transpile_program_to_c(prog: &Program) -> Result<String, String> {
+    let mut ctx = CGenCtx {
+        aliases: BTreeMap::new(),
+        structs: BTreeSet::new(),
+        str_vars: BTreeSet::new(),
+        uses_sha256: false,
+        uses_guard: false,
+    };
+
+    for item in &prog.items {
+        match item {
+            Item::TypeAlias(ta) => {
+                ctx.aliases.insert(ta.name.clone(), ta.base_type.name.clone());
+            }
+            Item::Struct(sd) => {
+                ctx.structs.insert(sd.name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let mut decls = String::new();
+    for item in &prog.items {
+        if let Item::Struct(sd) = item {
+            decls.push_str(&format!("typedef struct {{\n"));
+            for fd in &sd.fields {
+                decls.push_str(&format!("    {} {};\n", ctx.resolve_c_type(Some(&fd.ty)), fd.name));
+            }
+            decls.push_str(&format!("}} {};\n\n", sd.name));
+        }
+    }
+
+    let mut body_c = String::new();
+    let mut main_ret_ty: Option<String> = None;
     for item in &prog.items {
         if let Item::Fn(f) | Item::Workflow(f) = item {
             let is_main = f.name == "main";
             let c_name = if is_main { "korus_main".to_string() } else { f.name.clone() };
             let ret_ty = if f.return_type.is_none() {
-                "long long"
+                "long long".to_string()
             } else {
-                map_c_type(f.return_type.as_ref())
+                ctx.resolve_c_type(f.return_type.as_ref())
             };
             if is_main {
-                main_ret_ty = Some(ret_ty.to_string());
+                main_ret_ty = Some(ret_ty.clone());
             }
+            ctx.str_vars.clear();
             let params: Vec<String> = f
                 .params
                 .iter()
-                .map(|p| format!("{} {}", map_c_type(Some(&p.ty)), p.name))
+                .map(|p| {
+                    let pt = ctx.resolve_c_type(Some(&p.ty));
+                    if pt == "const char*" {
+                        ctx.str_vars.insert(p.name.clone());
+                    }
+                    format!("{pt} {}", p.name)
+                })
                 .collect();
             let param_str = if params.is_empty() { "void".to_string() } else { params.join(", ") };
-            c.push_str(&format!("{ret_ty} {c_name}({param_str}) {{\n"));
-            lower_block_to_c(&f.body, &mut c, 1, f.return_type.is_some())?;
+            body_c.push_str(&format!("{ret_ty} {c_name}({param_str}) {{\n"));
+            lower_block_to_c(&f.body, &mut body_c, 1, f.return_type.is_some(), &mut ctx)?;
             if f.return_type.is_none() {
-                c.push_str("    return 0;\n");
+                body_c.push_str("    return 0;\n");
             }
-            c.push_str("}\n\n");
+            body_c.push_str("}\n\n");
         }
     }
 
     if let Some(mty) = main_ret_ty {
-        c.push_str("int main(void) {\n");
+        body_c.push_str("int main(void) {\n");
         if mty == "const char*" {
-            c.push_str("    printf(\"%s\\n\", korus_main());\n    return 0;\n");
+            body_c.push_str("    printf(\"%s\\n\", korus_main());\n    return 0;\n");
         } else {
-            c.push_str("    long long r = (long long)korus_main();\n    printf(\"%lld\\n\", r);\n    return 0;\n");
+            body_c.push_str("    long long r = (long long)korus_main();\n    printf(\"%lld\\n\", r);\n    return 0;\n");
         }
-        c.push_str("}\n");
+        body_c.push_str("}\n");
     } else {
         return Err("program has no `fn main` or `workflow main` entrypoint for native binary".into());
     }
+
+    let mut c = String::from(
+        "/* Generated by Korus Native C99 Compiler */\n\
+         #include <stdio.h>\n\
+         #include <stdlib.h>\n\
+         #include <string.h>\n\n",
+    );
+    if ctx.uses_guard {
+        c.push_str(C_GUARD_HELPERS);
+    }
+    if ctx.uses_sha256 {
+        c.push_str(C_SHA256_HELPER);
+    }
+    c.push_str(&decls);
+    c.push_str(&body_c);
     Ok(c)
 }
 
@@ -1061,6 +1316,10 @@ struct KcpServeState {
     kem_material: String,
     xmss_root_pk: String,
     kem_pk: String,
+    mlkem_ek: String,
+    mlkem_dk: String,
+    mldsa_pk: String,
+    handshake_sig: String,
     poison_response: bool,
     nonces: std::collections::HashSet<String>,
     usage: std::collections::HashMap<String, i64>,
@@ -1086,8 +1345,12 @@ fn handle_kcp_line(state: &mut KcpServeState, raw_line: &str) -> Option<KcpActio
     }
     if line == "HANDSHAKE" {
         return Some(KcpAction::Reply(format!(
-            "{{\"ok\":true,\"protocol\":\"kcp/2.0\",\"xmss_root_pk\":\"{}\",\"kem_pk\":\"{}\"}}\n",
-            state.xmss_root_pk, state.kem_pk
+            "{{\"ok\":true,\"protocol\":\"kcp/2.0+fips203+fips204\",\"xmss_root_pk\":\"{}\",\"kem_pk\":\"{}\",\"mlkem_ek\":\"{}\",\"mldsa_pk\":\"{}\",\"handshake_sig\":\"{}\"}}\n",
+            state.xmss_root_pk,
+            state.kem_pk,
+            state.mlkem_ek,
+            state.mldsa_pk,
+            state.handshake_sig
         )));
     }
     if let Some(sealed) = line.strip_prefix("CALL ") {
@@ -1096,10 +1359,14 @@ fn handle_kcp_line(state: &mut KcpServeState, raw_line: &str) -> Option<KcpActio
         let nonce = sp.next().unwrap_or("");
         let aead_ct = sp.next().unwrap_or("");
 
-        let dec_res = korus_security::crypto::pq_kem_decaps(state.kem_material.as_bytes(), ct)
-            .and_then(|ss| {
-                korus_security::crypto::aead_decrypt_hex(ss.as_bytes(), nonce.as_bytes(), aead_ct)
-            });
+        let ss_res = if let Some(ml_ct) = ct.strip_prefix("mlkem768:") {
+            korus_security::crypto::mlkem768_decaps_b64(&state.mlkem_dk, ml_ct)
+        } else {
+            korus_security::crypto::pq_kem_decaps(state.kem_material.as_bytes(), ct)
+        };
+        let dec_res = ss_res.and_then(|ss| {
+            korus_security::crypto::aead_decrypt_hex(ss.as_bytes(), nonce.as_bytes(), aead_ct)
+        });
         let pt_bytes = match dec_res {
             Ok(b) => b,
             Err(e) => {
@@ -1239,6 +1506,17 @@ pub fn cmd_kcp_serve(args: &[String]) -> i32 {
 
     let xmss_root_pk = korus_security::crypto::pq_merkle_pubkey_hex(issuer_material.as_bytes());
     let kem_pk = korus_security::crypto::pq_kem_keygen(kem_material.as_bytes());
+    let mlkem_ek = korus_security::crypto::mlkem768_keygen_ek_b64(kem_material.as_bytes());
+    let mlkem_dk = korus_security::crypto::mlkem768_keygen_dk_b64(kem_material.as_bytes());
+    let mldsa_pk = korus_security::crypto::mldsa65_keygen_pk_b64(issuer_material.as_bytes());
+    let mldsa_sk = korus_security::crypto::mldsa65_keygen_sk_b64(issuer_material.as_bytes());
+    let hs_transcript = format!("kcp/3.0|{xmss_root_pk}|{mlkem_ek}");
+    let handshake_sig = korus_security::crypto::mldsa65_sign_b64(
+        &mldsa_sk,
+        hs_transcript.as_bytes(),
+        b"kcp-hs-attest",
+    )
+    .unwrap_or_default();
     let mut nonces = std::collections::HashSet::new();
     let mut usage = std::collections::HashMap::new();
     let wal = if let Some(ref dir) = state_dir {
@@ -1281,6 +1559,10 @@ pub fn cmd_kcp_serve(args: &[String]) -> i32 {
         kem_material,
         xmss_root_pk,
         kem_pk,
+        mlkem_ek,
+        mlkem_dk,
+        mldsa_pk,
+        handshake_sig,
         poison_response,
         nonces,
         usage,

@@ -4430,6 +4430,30 @@ impl Vm {
                     &sig,
                 )))
             }
+            ("Verify", "prove") => {
+                let cond = matches!(args.first().map(|v| v.untaint()), Some(Value::Bool(true)));
+                if !cond {
+                    return Err(RuntimeError {
+                        message: "verification error: Verify.prove invariant failed at runtime".into(),
+                        line,
+                    });
+                }
+                Ok(Value::Bool(true))
+            }
+            ("Verify", "interval_safe") => {
+                let int_at = |idx: usize| -> i64 {
+                    match args.get(idx).map(|v| v.untaint()) {
+                        Some(Value::Int(n)) => *n,
+                        Some(Value::Float(x)) => *x as i64,
+                        _ => 0,
+                    }
+                };
+                let vmin = int_at(0);
+                let vmax = int_at(1);
+                let lo = int_at(2);
+                let hi = int_at(3);
+                Ok(Value::Bool(vmin <= vmax && vmin >= lo && vmax <= hi))
+            }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {
                     return Err(RuntimeError {
@@ -5009,12 +5033,33 @@ fn kcp_tcp_call_remote(
         message: format!("Kcp.tcp_call handshake read failed: {e}"),
         line,
     })?;
-    let kem_pk = extract_json_str_field(&hs_line, "kem_pk").ok_or_else(|| RuntimeError {
-        message: format!("Kcp.tcp_call invalid handshake reply: {hs_line}"),
+    let xmss_root_pk = extract_json_str_field(&hs_line, "xmss_root_pk").unwrap_or_default();
+    let mlkem_ek = extract_json_str_field(&hs_line, "mlkem_ek").ok_or_else(|| RuntimeError {
+        message: format!("Kcp.tcp_call server missing FIPS 203 mlkem_ek: {hs_line}"),
         line,
     })?;
+    let mldsa_pk = extract_json_str_field(&hs_line, "mldsa_pk").ok_or_else(|| RuntimeError {
+        message: format!("Kcp.tcp_call server missing FIPS 204 mldsa_pk: {hs_line}"),
+        line,
+    })?;
+    let handshake_sig =
+        extract_json_str_field(&hs_line, "handshake_sig").ok_or_else(|| RuntimeError {
+            message: format!("Kcp.tcp_call server missing FIPS 204 handshake_sig: {hs_line}"),
+            line,
+        })?;
+    let hs_transcript = format!("kcp/3.0|{xmss_root_pk}|{mlkem_ek}");
+    if !korus_security::crypto::mldsa65_verify_b64(
+        &mldsa_pk,
+        hs_transcript.as_bytes(),
+        &handshake_sig,
+    ) {
+        return Err(RuntimeError {
+            message: "Kcp.tcp_call security error: server FIPS 204 ML-DSA-65 handshake signature failed verification".into(),
+            line,
+        });
+    }
 
-    let (ct, ss) = korus_security::crypto::pq_kem_encaps(&kem_pk, call_id.as_bytes())
+    let (ct, ss) = korus_security::crypto::mlkem768_encaps_b64(&mlkem_ek, call_id.as_bytes())
         .map_err(|e| RuntimeError { message: e, line })?;
     let nonce = korus_security::crypto::sha256_hex(format!("kcp-tcp:{call_id}").as_bytes());
     let pt = format!("{cap_token}\t{call_id}\t{tool}\t{arg}");
@@ -5024,7 +5069,7 @@ fn kcp_tcp_call_remote(
         pt.as_bytes(),
     );
 
-    let frame = format!("CALL {ct}|{}|{aead_ct}\nQUIT\n", &nonce[..16]);
+    let frame = format!("CALL mlkem768:{ct}|{}|{aead_ct}\nQUIT\n", &nonce[..16]);
     stream.write_all(frame.as_bytes()).map_err(|e| RuntimeError {
         message: format!("Kcp.tcp_call call write failed: {e}"),
         line,

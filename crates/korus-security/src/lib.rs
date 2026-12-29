@@ -5,6 +5,7 @@ pub mod dataflow;
 pub mod features;
 pub mod kcp;
 pub mod languages;
+pub mod mcp_audit;
 pub mod mldsa65;
 pub mod pqc_std;
 pub mod rules;

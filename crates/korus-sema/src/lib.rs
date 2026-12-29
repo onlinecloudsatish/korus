@@ -797,6 +797,7 @@ impl Checker {
                         | "Kcp"
                         | "MlKem768"
                         | "MlDsa65"
+                        | "Receipt"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1330,7 +1331,9 @@ impl Checker {
             ("HumanGate", "approve") | ("HumanGate", "interrupt") => Type::Bool,
             ("HumanGate", "resume") | ("HumanGate", "status") => Type::Str,
             ("HumanGate", "bind_wal") => Type::Int,
-            ("Mcp", "register_tool") | ("Mcp", "tools_list") => Type::Str,
+            ("Mcp", "register_tool") | ("Mcp", "tools_list") | ("Mcp", "audit_manifest") => {
+                Type::Str
+            }
             ("Mcp", "call_envelope") => {
                 if args.iter().any(|t| t.contains_secret()) {
                     self.err(
@@ -1368,11 +1371,13 @@ impl Checker {
             | ("Kcp", "quorum_verify")
             | ("Kcp", "seal_call")
             | ("Kcp", "open_call") => Type::Str,
-            ("Kcp", "exec_cap") => {
+            ("Kcp", "exec_cap") | ("Kcp", "tcp_call") => {
                 if args.iter().any(|t| t.contains_secret()) {
                     self.err(
                         span,
-                        "information-flow leak: Secret value cannot flow into `Kcp.exec_cap`",
+                        format!(
+                            "information-flow leak: Secret value cannot flow into `{module}.{method}`"
+                        ),
                     );
                 }
                 Type::Str
@@ -1386,6 +1391,16 @@ impl Checker {
             | ("MlKem768", "decapsulate") => Type::Str,
             ("MlDsa65", "keygen_pk") | ("MlDsa65", "keygen_sk") | ("MlDsa65", "sign") => Type::Str,
             ("MlDsa65", "verify") => Type::Bool,
+            ("Receipt", "issue") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Receipt.issue`",
+                    );
+                }
+                Type::Str
+            }
+            ("Receipt", "verify") => Type::Bool,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

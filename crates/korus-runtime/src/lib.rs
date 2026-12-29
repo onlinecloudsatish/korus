@@ -3795,6 +3795,30 @@ impl Vm {
                     items.join(",")
                 )))
             }
+            ("Mcp", "audit_manifest") => {
+                let raw_cfg = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mut proofs = Vec::new();
+                let all_os = [
+                    korus_security::TargetOs::Linux,
+                    korus_security::TargetOs::MacOS,
+                    korus_security::TargetOs::Windows,
+                ];
+                korus_security::mcp_audit::analyze_mcp_source(
+                    "manifest.json",
+                    &raw_cfg,
+                    &all_os,
+                    &mut proofs,
+                );
+                if proofs.is_empty() {
+                    Ok(Value::Str("MCP_AUDIT_CLEAN".into()))
+                } else {
+                    let summary: Vec<String> = proofs
+                        .iter()
+                        .map(|p| format!("{}:L{}:{}", p.rule_id, p.line, p.title))
+                        .collect();
+                    Ok(Value::Str(summary.join(" | ")))
+                }
+            }
             ("Mcp", "call_envelope") => {
                 if args.iter().any(|v| v.is_secret()) {
                     return Err(RuntimeError {
@@ -4275,6 +4299,22 @@ impl Vm {
                 })?;
                 Ok(Value::Str(String::from_utf8_lossy(&pt).to_string()))
             }
+            ("Kcp", "tcp_call") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Kcp.tcp_call".into(),
+                        line,
+                    });
+                }
+                let host_port = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let cap_token = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let call_id = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let tool = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let arg = args.get(4).map(|v| v.to_string()).unwrap_or_default();
+                let out = kcp_tcp_call_remote(&host_port, &cap_token, &call_id, &tool, &arg, line)?;
+                self.engine.record("kcp_tcp_call", &tool, &call_id);
+                Ok(Value::Str(out))
+            }
             ("MlKem768", "keygen_ek") => {
                 let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
                 Ok(Value::Str(korus_security::crypto::mlkem768_keygen_ek_b64(seed.as_bytes())))
@@ -4329,6 +4369,64 @@ impl Vm {
                 Ok(Value::Bool(korus_security::crypto::mldsa65_verify_b64(
                     &pk,
                     msg.as_bytes(),
+                    &sig,
+                )))
+            }
+            ("Receipt", "issue") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Receipt.issue".into(),
+                        line,
+                    });
+                }
+                let sk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let model = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let prompt = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let response = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let tokens = match args.get(4) {
+                    Some(Value::Int(n)) => *n,
+                    Some(v) => v.to_string().parse::<i64>().unwrap_or(0),
+                    None => 0,
+                };
+                let seq = self.engine.seq.fetch_add(1, Ordering::Relaxed);
+                let prompt_h = korus_security::crypto::hex_encode(
+                    &korus_security::pqc_std::sha3_256_bytes(prompt.as_bytes()),
+                );
+                let resp_h = korus_security::crypto::hex_encode(
+                    &korus_security::pqc_std::sha3_256_bytes(response.as_bytes()),
+                );
+                let payload = format!(
+                    "korus-receipt/v1|model={model}|prompt_sha3={prompt_h}|response_sha3={resp_h}|tokens={tokens}|seq={seq}"
+                );
+                let receipt_h = korus_security::crypto::hex_encode(
+                    &korus_security::pqc_std::sha3_256_bytes(payload.as_bytes()),
+                );
+                let sig = korus_security::crypto::mldsa65_sign_b64(
+                    &sk,
+                    payload.as_bytes(),
+                    receipt_h.as_bytes(),
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.record("receipt_issued", &model, &receipt_h[..12]);
+                Ok(Value::Str(format!(
+                    "{{\"protocol\":\"korus-receipt/v1\",\"payload\":\"{}\",\"receipt_sha3\":\"{}\",\"mldsa65_sig\":\"{}\"}}",
+                    escape_json(&payload),
+                    receipt_h,
+                    sig
+                )))
+            }
+            ("Receipt", "verify") => {
+                let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let receipt_json = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let Some(payload) = extract_json_str_field(&receipt_json, "payload") else {
+                    return Ok(Value::Bool(false));
+                };
+                let Some(sig) = extract_json_str_field(&receipt_json, "mldsa65_sig") else {
+                    return Ok(Value::Bool(false));
+                };
+                Ok(Value::Bool(korus_security::crypto::mldsa65_verify_b64(
+                    &pk,
+                    payload.as_bytes(),
                     &sig,
                 )))
             }
@@ -4831,6 +4929,121 @@ fn local_http_post_json(
         body_bytes.to_vec()
     };
     Ok(String::from_utf8_lossy(&decoded).to_string())
+}
+
+fn extract_json_str_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let bytes = json.as_bytes();
+    let mut i = start;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let nxt = bytes[i + 1];
+            match nxt {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                other => out.push(other as char),
+            }
+            i += 2;
+        } else if b == b'"' {
+            return Some(out);
+        } else {
+            let ch = json[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn kcp_tcp_call_remote(
+    host_port: &str,
+    cap_token: &str,
+    call_id: &str,
+    tool: &str,
+    arg: &str,
+    line: usize,
+) -> Result<String, RuntimeError> {
+    use std::io::BufRead;
+
+    let (host, port, _) = parse_loopback_http_url(&format!("http://{host_port}"), line)?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| RuntimeError {
+            message: format!("Kcp.tcp_call DNS error for `{host_port}`: {e}"),
+            line,
+        })?
+        .find(|a| a.ip().is_loopback())
+        .ok_or_else(|| RuntimeError {
+            message: format!("security error: Kcp.tcp_call `{host_port}` must resolve to loopback"),
+            line,
+        })?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| {
+        RuntimeError {
+            message: format!("Kcp.tcp_call connect `{addr}` failed: {e}"),
+            line,
+        }
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| RuntimeError {
+        message: format!("Kcp.tcp_call stream clone failed: {e}"),
+        line,
+    })?);
+
+    stream.write_all(b"HANDSHAKE\n").map_err(|e| RuntimeError {
+        message: format!("Kcp.tcp_call handshake write failed: {e}"),
+        line,
+    })?;
+    let _ = stream.flush();
+
+    let mut hs_line = String::new();
+    reader.read_line(&mut hs_line).map_err(|e| RuntimeError {
+        message: format!("Kcp.tcp_call handshake read failed: {e}"),
+        line,
+    })?;
+    let kem_pk = extract_json_str_field(&hs_line, "kem_pk").ok_or_else(|| RuntimeError {
+        message: format!("Kcp.tcp_call invalid handshake reply: {hs_line}"),
+        line,
+    })?;
+
+    let (ct, ss) = korus_security::crypto::pq_kem_encaps(&kem_pk, call_id.as_bytes())
+        .map_err(|e| RuntimeError { message: e, line })?;
+    let nonce = korus_security::crypto::sha256_hex(format!("kcp-tcp:{call_id}").as_bytes());
+    let pt = format!("{cap_token}\t{call_id}\t{tool}\t{arg}");
+    let aead_ct = korus_security::crypto::aead_encrypt_hex(
+        ss.as_bytes(),
+        nonce[..16].as_bytes(),
+        pt.as_bytes(),
+    );
+
+    let frame = format!("CALL {ct}|{}|{aead_ct}\nQUIT\n", &nonce[..16]);
+    stream.write_all(frame.as_bytes()).map_err(|e| RuntimeError {
+        message: format!("Kcp.tcp_call call write failed: {e}"),
+        line,
+    })?;
+    let _ = stream.flush();
+
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).map_err(|e| RuntimeError {
+        message: format!("Kcp.tcp_call reply read failed: {e}"),
+        line,
+    })?;
+    if !resp_line.contains("\"ok\":true") {
+        let err = extract_json_str_field(&resp_line, "error").unwrap_or(resp_line);
+        return Err(RuntimeError {
+            message: format!("Kcp.tcp_call rejected by server: {err}"),
+            line,
+        });
+    }
+    Ok(extract_json_str_field(&resp_line, "output").unwrap_or(resp_line))
 }
 
 pub fn sanitize_relative_path(raw: &str, line: usize) -> Result<String, RuntimeError> {

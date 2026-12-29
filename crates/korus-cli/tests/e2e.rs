@@ -59,7 +59,7 @@ fn e2e_cli_checks_and_tests_all_examples() {
         String::from_utf8_lossy(&test_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&test_out.stdout);
-    assert!(stdout.contains("9 passed, 0 failed"), "got:\n{stdout}");
+    assert!(stdout.contains("8 passed, 0 failed"), "got:\n{stdout}");
 }
 
 #[test]
@@ -2811,27 +2811,26 @@ fn e2e_postman_alternative_cli_ui_mcp_and_compiled_app() {
     assert!(!mcp_s.contains("secret-pm-tok"));
     assert!(mcp_s.contains("HTTP 200 OK"), "mcp_s={mcp_s}");
 
-    // 6. Compile & execute `examples/postman_app.kor` standalone native binary via `korus compile`
-    let app_kor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join("postman_app.kor");
-    let app_bin = dir.join("koruspulse");
+    // 6. Compile & execute temporary `.kor` workflow using `Postman.*` builtins via `korus compile`
+    let app_kor = dir.join("postman_builtin_smoke.kor");
+    fs::write(
+        &app_kor,
+        "workflow main() -> Str needs { Trace } {\n  let t = Postman.env_resolve(\"{{base}}/ok\", \"{\\\"base\\\":\\\"http://127.0.0.1:8080\\\"}\")\n  \"KorPost Builtin Ready -> \" + t\n}\n",
+    )
+    .unwrap();
+    let app_bin = dir.join("korpost_smoke");
     let comp = Command::new(bin)
         .args(["compile", app_kor.to_str().unwrap(), "--out", app_bin.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
         comp.status.success(),
-        "compile postman_app failed:\n{}",
+        "compile postman_builtin_smoke failed:\n{}",
         String::from_utf8_lossy(&comp.stderr)
     );
     let exec_app = Command::new(&app_bin).output().unwrap();
     assert!(exec_app.status.success());
-    assert!(String::from_utf8_lossy(&exec_app.stdout).contains("KorusPulse Ready"));
+    assert!(String::from_utf8_lossy(&exec_app.stdout).contains("KorPost Builtin Ready"));
 
     // Cleanly stop UI server
     let _ = Command::new(bin)

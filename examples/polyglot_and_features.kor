@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=536")
+    assert contains(audit, "implemented=539")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=536")
+    assert contains(audit, "implemented=539")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -316,8 +316,8 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let kcp_msg = Kcp.seal_call(kcp_pk, "kcp-ent", "secure-args")
     assert Kcp.open_call("kcp-srv-seed", kcp_msg) == "secure-args"
 
-    assert Matrix.n_plus_1_scope() == 537
-    assert contains(Matrix.next_frontier(), "SLOT#537|KOR-NEXT-537|")
+    assert Matrix.n_plus_1_scope() == 540
+    assert contains(Matrix.next_frontier(), "SLOT#540|KOR-NEXT-540|")
     assert Crypto.sha3_256("abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
 
     let ml_ek = MlKem768.keygen_ek("fips203-example-seed")
@@ -360,8 +360,13 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert Neural.transformer_init("tiny_t", vocab_n, 16, 2, 7)
     let lm_loss = Neural.train_lm("tiny_t", enc_ids, 6, 0.25)
     assert lm_loss >= 0.0
+    assert Neural.accel_benchmark("tiny_t", 5) > 0.0
     let gen_ids = Neural.generate("tiny_t", enc_ids, 2)
     assert len(gen_ids) == 2
+
+    assert Neural.load_pretrained("sec_nano")
+    let nano_out = Neural.complete_pretrained("sec_nano", "audit=>", 4)
+    assert len(nano_out) > 0
 
     assert Shadow.begin("ex_sh", ".")
     assert Shadow.write("ex_sh", "preview.kor", "let safe = 1\n")

@@ -418,8 +418,8 @@ mod tests {
         assert_eq!(hits[0].doc_id, "d1");
         assert!(hits[0].score > 0.35);
 
-        let dir = std::env::temp_dir();
-        let p = dir.join(format!("korus_ann_test_{}.ann", std::process::id()));
+        let mut p = std::env::temp_dir();
+        p.push(format!("korus_ann_test_{}.ann", std::process::id()));
         let bytes = idx.save_binary(&p).unwrap();
         assert!(bytes > 100);
         let reloaded = AnnIndex::load_binary(&p).unwrap();

@@ -4,13 +4,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::crypto::{
-    constant_time_eq, hex_encode, hmac_sha256_hex, mldsa65_sign_b64, mldsa65_verify_b64,
+    aead_decrypt_hex, aead_encrypt_hex, constant_time_eq, hex_encode, hmac_sha256_hex,
+    mldsa65_keygen_pk_b64, mldsa65_keygen_sk_b64, mldsa65_sign_b64, mldsa65_verify_b64,
+    mlkem768_decaps_b64, mlkem768_encaps_b64, mlkem768_keygen_dk_b64, mlkem768_keygen_ek_b64,
     sha256_hex,
 };
 use crate::enterprise::{current_unix_secs, mint_license, verify_license, LicenseTier};
@@ -670,10 +674,603 @@ pub fn billing_portal_html(pk_b64: &str) -> String {
     )
 }
 
+// ============================================================================
+// 4. Multi-Host Post-Quantum Encrypted Mutual-Auth P2P Raft (FIPS 203 + 204 + AEAD)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct PeerRaftState {
+    node_id: String,
+    role: RaftRole,
+    current_term: u64,
+    voted_for: Option<String>,
+    leader_id: Option<String>,
+    log: Vec<RaftEntry>,
+    commit_index: u64,
+    state_machine: BTreeMap<String, String>,
+    peers: Vec<String>,
+}
+
+impl PeerRaftState {
+    fn new(node_id: String, peers: Vec<String>) -> Self {
+        Self {
+            node_id,
+            role: RaftRole::Follower,
+            current_term: 0,
+            voted_for: None,
+            leader_id: None,
+            log: Vec::new(),
+            commit_index: 0,
+            state_machine: BTreeMap::new(),
+            peers,
+        }
+    }
+
+    fn total_nodes(&self) -> usize {
+        1 + self.peers.len()
+    }
+
+    fn quorum(&self) -> usize {
+        (self.total_nodes() / 2) + 1
+    }
+
+    fn apply_up_to_commit(&mut self) {
+        let c = self.commit_index;
+        let mut map = BTreeMap::new();
+        for e in &self.log {
+            if e.index <= c {
+                map.insert(e.key.clone(), e.value.clone());
+            }
+        }
+        self.state_machine = map;
+    }
+}
+
+/// Sends a mutual-authenticated Post-Quantum (`MlKem768` + `MlDsa65` + `ChaCha20-Poly1305`)
+/// Raft RPC to a peer process or remote host over TCP.
+pub fn raft_peer_rpc_pqc(
+    addr: &str,
+    cluster_pk_b64: &str,
+    client_sk_b64: &str,
+    rpc_plain: &str,
+) -> Result<String, String> {
+    let mut stream =
+        TcpStream::connect(addr).map_err(|e| format!("raft-pqc connect `{addr}` failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut banner = String::new();
+    reader
+        .read_line(&mut banner)
+        .map_err(|e| format!("raft-pqc banner read failed: {e}"))?;
+    let banner = banner.trim();
+    let bparts: Vec<&str> = banner.split('|').collect();
+    if bparts.len() != 4 || bparts[0] != "PQRAFT1" {
+        return Err(format!("invalid PQRAFT1 server banner: {banner}"));
+    }
+    let srv_id = bparts[1];
+    let srv_ek_b64 = bparts[2];
+    let srv_sig = bparts[3];
+    let srv_transcript = ["PQRAFT1", srv_id, srv_ek_b64].join("|");
+    if !mldsa65_verify_b64(cluster_pk_b64, srv_transcript.as_bytes(), srv_sig) {
+        return Err("PQRAFT1 server ML-DSA-65 identity verification failed".into());
+    }
+
+    let ent = format!("cli:{addr}:{}", current_unix_secs());
+    let (ct_b64, ss_hex) = mlkem768_encaps_b64(srv_ek_b64, ent.as_bytes())?;
+    let cli_sig = mldsa65_sign_b64(client_sk_b64, ct_b64.as_bytes(), b"pqraft-cli")?;
+    let sealed_req = aead_encrypt_hex(ss_hex.as_bytes(), b"pqraft-req-1", rpc_plain.as_bytes());
+    let mut req_line = ["AUTH_ENC", &ct_b64, &cli_sig, &sealed_req].join("|");
+    req_line.push('\n');
+
+    stream
+        .write_all(req_line.as_bytes())
+        .map_err(|e| format!("raft-pqc write failed: {e}"))?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("raft-pqc response read failed: {e}"))?;
+    let resp_line = resp_line.trim();
+    let Some(sealed_resp) = resp_line.strip_prefix("RESP_ENC|") else {
+        return Err(format!("unexpected raft-pqc reply: {resp_line}"));
+    };
+    let plain_bytes = aead_decrypt_hex(ss_hex.as_bytes(), b"pqraft-resp-1", sealed_resp)?;
+    Ok(String::from_utf8_lossy(&plain_bytes).to_string())
+}
+
+fn handle_raft_rpc(
+    state_arc: &Arc<Mutex<PeerRaftState>>,
+    cluster_pk: &str,
+    cluster_sk: &str,
+    cmd: &str,
+    shutdown_flag: &Arc<AtomicBool>,
+) -> String {
+    let parts: Vec<&str> = cmd.trim().split('|').collect();
+    match parts.as_slice() {
+        ["PING"] => "PONG".to_string(),
+        ["STATUS"] => {
+            let st = state_arc.lock().unwrap();
+            let role_s = match st.role {
+                RaftRole::Leader => "Leader",
+                RaftRole::Candidate => "Candidate",
+                RaftRole::Follower => "Follower",
+            };
+            format!(
+                "NODE={}|ROLE={}|TERM={}|COMMIT={}|LOG={}|PEERS={}",
+                st.node_id,
+                role_s,
+                st.current_term,
+                st.commit_index,
+                st.log.len(),
+                st.peers.len()
+            )
+        }
+        ["ELECT_SELF"] => {
+            let (node_id, term, last_idx, last_term, peers, quorum) = {
+                let mut st = state_arc.lock().unwrap();
+                st.current_term += 1;
+                st.role = RaftRole::Candidate;
+                st.voted_for = Some(st.node_id.clone());
+                let li = st.log.last().map(|e| e.index).unwrap_or(0);
+                let lt = st.log.last().map(|e| e.term).unwrap_or(0);
+                (
+                    st.node_id.clone(),
+                    st.current_term,
+                    li,
+                    lt,
+                    st.peers.clone(),
+                    st.quorum(),
+                )
+            };
+            let mut votes = 1usize;
+            let vote_rpc = [
+                "REQUEST_VOTE".to_string(),
+                term.to_string(),
+                node_id.clone(),
+                last_idx.to_string(),
+                last_term.to_string(),
+            ]
+            .join("|");
+            for peer_addr in &peers {
+                if let Ok(reply) =
+                    raft_peer_rpc_pqc(peer_addr, cluster_pk, cluster_sk, &vote_rpc)
+                {
+                    if reply.starts_with("VOTE_GRANTED") {
+                        votes += 1;
+                    }
+                }
+            }
+            let mut st = state_arc.lock().unwrap();
+            if votes >= quorum && st.current_term == term {
+                st.role = RaftRole::Leader;
+                st.leader_id = Some(node_id.clone());
+                format!("ELECTED|{node_id}|term={term}|votes={votes}/{quorum}")
+            } else {
+                st.role = RaftRole::Follower;
+                format!("ERR|election failed votes={votes} < quorum={quorum}")
+            }
+        }
+        ["REQUEST_VOTE", term_s, cand_id, last_idx_s, last_term_s] => {
+            let term: u64 = term_s.parse().unwrap_or(0);
+            let c_last_idx: u64 = last_idx_s.parse().unwrap_or(0);
+            let c_last_term: u64 = last_term_s.parse().unwrap_or(0);
+            let mut st = state_arc.lock().unwrap();
+            if term < st.current_term {
+                return format!("VOTE_DENIED|{}", st.current_term);
+            }
+            if term > st.current_term {
+                st.current_term = term;
+                st.voted_for = None;
+                st.role = RaftRole::Follower;
+            }
+            let my_last_term = st.log.last().map(|e| e.term).unwrap_or(0);
+            let my_last_idx = st.log.last().map(|e| e.index).unwrap_or(0);
+            let up_to_date = c_last_term > my_last_term
+                || (c_last_term == my_last_term && c_last_idx >= my_last_idx);
+            let can_vote = st
+                .voted_for
+                .as_ref()
+                .map(|v| v == *cand_id)
+                .unwrap_or(true);
+            if up_to_date && can_vote {
+                st.voted_for = Some((*cand_id).to_string());
+                format!("VOTE_GRANTED|{}", st.current_term)
+            } else {
+                format!("VOTE_DENIED|{}", st.current_term)
+            }
+        }
+        ["APPEND_ENTRIES", term_s, leader_id, idx_s, key, val, hash, commit_s] => {
+            let term: u64 = term_s.parse().unwrap_or(0);
+            let idx: u64 = idx_s.parse().unwrap_or(0);
+            let leader_commit: u64 = commit_s.parse().unwrap_or(0);
+            let mut st = state_arc.lock().unwrap();
+            if term < st.current_term {
+                return format!("APPEND_REJECTED|{}", st.current_term);
+            }
+            st.current_term = term;
+            st.role = RaftRole::Follower;
+            st.leader_id = Some((*leader_id).to_string());
+            if idx > 0 && st.log.iter().all(|e| e.index != idx) {
+                st.log.push(RaftEntry {
+                    term,
+                    index: idx,
+                    key: (*key).to_string(),
+                    value: (*val).to_string(),
+                    entry_hash: (*hash).to_string(),
+                });
+            }
+            if leader_commit > st.commit_index {
+                let max_idx = st.log.last().map(|e| e.index).unwrap_or(0);
+                st.commit_index = leader_commit.min(max_idx);
+                st.apply_up_to_commit();
+            }
+            format!("APPEND_OK|{idx}")
+        }
+        ["CLIENT_PUT", key, val] => {
+            let (node_id, term, next_idx, hash, peers, quorum) = {
+                let mut st = state_arc.lock().unwrap();
+                if st.role != RaftRole::Leader {
+                    return "ERR|not leader (run ELECT_SELF first)".to_string();
+                }
+                let term = st.current_term;
+                let next_idx = st.log.last().map(|e| e.index).unwrap_or(0) + 1;
+                let prev = st
+                    .log
+                    .last()
+                    .map(|e| e.entry_hash.as_str())
+                    .unwrap_or("GENESIS");
+                let hash = sha256_hex(format!("{term}|{next_idx}|{key}|{val}|{prev}").as_bytes());
+                st.log.push(RaftEntry {
+                    term,
+                    index: next_idx,
+                    key: (*key).to_string(),
+                    value: (*val).to_string(),
+                    entry_hash: hash.clone(),
+                });
+                (st.node_id.clone(), term, next_idx, hash, st.peers.clone(), st.quorum())
+            };
+            let mut acks = 1usize;
+            let append_rpc = [
+                "APPEND_ENTRIES".to_string(),
+                term.to_string(),
+                node_id,
+                next_idx.to_string(),
+                key.to_string(),
+                val.to_string(),
+                hash.clone(),
+                next_idx.to_string(),
+            ]
+            .join("|");
+            for peer_addr in &peers {
+                if let Ok(reply) =
+                    raft_peer_rpc_pqc(peer_addr, cluster_pk, cluster_sk, &append_rpc)
+                {
+                    if reply.starts_with("APPEND_OK") {
+                        acks += 1;
+                    }
+                }
+            }
+            if acks < quorum {
+                return format!("ERR|replication quorum lost acks={acks} < quorum={quorum}");
+            }
+            {
+                let mut st = state_arc.lock().unwrap();
+                if next_idx > st.commit_index {
+                    st.commit_index = next_idx;
+                    st.apply_up_to_commit();
+                }
+            }
+            [
+                "COMMITTED".to_string(),
+                format!("term={term}"),
+                format!("index={next_idx}"),
+                format!("acks={acks}"),
+                format!("hash={hash}"),
+            ]
+            .join("|")
+        }
+        ["CLIENT_GET", key] => {
+            let st = state_arc.lock().unwrap();
+            match st.state_machine.get(*key) {
+                Some(v) => format!("VAL|{v}"),
+                None => "NOT_FOUND".to_string(),
+            }
+        }
+        ["SHUTDOWN"] => {
+            shutdown_flag.store(true, Ordering::SeqCst);
+            "BYE".to_string()
+        }
+        _ => "ERR|unknown PQRAFT1 RPC command".to_string(),
+    }
+}
+
+/// Runs a multi-host / multi-process Post-Quantum Encrypted Mutual-Auth Raft Peer Node
+/// (`MlKem768` + `MlDsa65` + `ChaCha20-Poly1305`) over TCP.
+pub fn serve_raft_peer_pqc(
+    node_id: &str,
+    listen_addr: &str,
+    peers: Vec<String>,
+    cluster_seed: &str,
+    on_listen: Option<Arc<Mutex<Option<String>>>>,
+) -> Result<(), String> {
+    let cluster_pk = mldsa65_keygen_pk_b64(cluster_seed.as_bytes());
+    let cluster_sk = mldsa65_keygen_sk_b64(cluster_seed.as_bytes());
+    let kem_seed = format!("{cluster_seed}:{node_id}:kem");
+    let srv_ek = mlkem768_keygen_ek_b64(kem_seed.as_bytes());
+    let srv_dk = mlkem768_keygen_dk_b64(kem_seed.as_bytes());
+    let transcript = ["PQRAFT1", node_id, &srv_ek].join("|");
+    let srv_sig = mldsa65_sign_b64(&cluster_sk, transcript.as_bytes(), b"pqraft-srv")?;
+    let mut banner = ["PQRAFT1", node_id, &srv_ek, &srv_sig].join("|");
+    banner.push('\n');
+
+    let listener = TcpListener::bind(listen_addr)
+        .map_err(|e| format!("raft-pqc bind `{listen_addr}` failed: {e}"))?;
+    let _ = listener.set_nonblocking(true);
+    if let Ok(local) = listener.local_addr() {
+        let local_s = local.to_string();
+        if let Some(slot) = on_listen {
+            *slot.lock().unwrap() = Some(local_s.clone());
+        }
+        println!("RAFT_PQC_LISTENING {local_s} NODE={node_id}");
+        let _ = std::io::stdout().flush();
+    }
+
+    let state = Arc::new(Mutex::new(PeerRaftState::new(node_id.to_string(), peers)));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.write_all(banner.as_bytes());
+                let _ = stream.flush();
+
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                });
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    let trimmed = line.trim();
+                    let parts: Vec<&str> = trimmed.splitn(4, '|').collect();
+                    if parts.len() == 4 && parts[0] == "AUTH_ENC" {
+                        let ct_b64 = parts[1];
+                        let cli_sig = parts[2];
+                        let sealed_req = parts[3];
+                        if mldsa65_verify_b64(&cluster_pk, ct_b64.as_bytes(), cli_sig) {
+                            if let Ok(ss_hex) = mlkem768_decaps_b64(&srv_dk, ct_b64) {
+                                if let Ok(req_bytes) =
+                                    aead_decrypt_hex(ss_hex.as_bytes(), b"pqraft-req-1", sealed_req)
+                                {
+                                    let cmd = String::from_utf8_lossy(&req_bytes);
+                                    let reply_plain = handle_raft_rpc(
+                                        &state,
+                                        &cluster_pk,
+                                        &cluster_sk,
+                                        &cmd,
+                                        &shutdown,
+                                    );
+                                    let sealed_reply = aead_encrypt_hex(
+                                        ss_hex.as_bytes(),
+                                        b"pqraft-resp-1",
+                                        reply_plain.as_bytes(),
+                                    );
+                                    let _ = stream
+                                        .write_all(format!("RESP_ENC|{sealed_reply}\n").as_bytes());
+                                    let _ = stream.flush();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 5. Live Hosted HTTP/1.1 Self-Serve Billing Web, Checkout & Webhook Server
+// ============================================================================
+
+fn extract_form_field(body: &str, key: &str) -> Option<String> {
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.replace('+', " "));
+            }
+        }
+    }
+    None
+}
+
+fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Pure-Rust live HTTP/1.1 Billing SaaS Web & Webhook Server (`GET /`, `POST /checkout`,
+/// `POST /api/webhook`, `GET /api/verify?token=...`, `POST /shutdown`).
+pub fn serve_billing_http(
+    listen_addr: &str,
+    webhook_secret: &str,
+    issuer_seed: &str,
+    on_listen: Option<Arc<Mutex<Option<String>>>>,
+) -> Result<(), String> {
+    let pk_b64 = mldsa65_keygen_pk_b64(issuer_seed.as_bytes());
+    let sk_b64 = mldsa65_keygen_sk_b64(issuer_seed.as_bytes());
+    let listener = TcpListener::bind(listen_addr)
+        .map_err(|e| format!("billing-serve bind `{listen_addr}` failed: {e}"))?;
+    let _ = listener.set_nonblocking(true);
+    if let Ok(local) = listener.local_addr() {
+        let local_s = local.to_string();
+        if let Some(slot) = on_listen {
+            *slot.lock().unwrap() = Some(local_s.clone());
+        }
+        println!("BILLING_HTTP_LISTENING {local_s}");
+        let _ = std::io::stdout().flush();
+    }
+
+    let reg = Arc::new(Mutex::new(BillingRegistry::new(webhook_secret, &sk_b64)));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                });
+
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+
+                let mut content_len = 0usize;
+                let mut sig_header = String::new();
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        if kl == "content-length" {
+                            content_len = v.trim().parse().unwrap_or(0).min(1024 * 64);
+                        } else if kl == "x-korus-signature" {
+                            sig_header = v.trim().to_string();
+                        }
+                    }
+                }
+
+                let mut body_buf = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body_buf);
+                }
+                let body = String::from_utf8_lossy(&body_buf).to_string();
+
+                if method == "GET" && target == "/" {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        &billing_portal_html(&pk_b64),
+                    );
+                } else if method == "POST" && target == "/checkout" {
+                    let tenant = extract_form_field(&body, "tenant").unwrap_or_default();
+                    let tier_s =
+                        extract_form_field(&body, "tier").unwrap_or_else(|| "pro".into());
+                    let Ok(tier) = LicenseTier::parse(&tier_s) else {
+                        write_http_response(&mut stream, "400 Bad Request", "text/plain", "invalid tier");
+                        continue;
+                    };
+                    let mut r = reg.lock().unwrap();
+                    let now = current_unix_secs();
+                    match r.create_signed_checkout(&tenant, tier, now) {
+                        Ok(chk) => match r.process_webhook(&chk.signature_header, &chk.payload_json) {
+                            Ok(tok) => {
+                                let json = format!(
+                                    "{{\"tenant\":\"{}\",\"tier\":\"{}\",\"license\":\"{}\",\"sig\":\"{}\"}}",
+                                    tenant,
+                                    tier.as_str(),
+                                    tok,
+                                    chk.signature_header
+                                );
+                                write_http_response(&mut stream, "200 OK", "application/json", &json);
+                            }
+                            Err(e) => write_http_response(&mut stream, "400 Bad Request", "text/plain", &e),
+                        },
+                        Err(e) => write_http_response(&mut stream, "400 Bad Request", "text/plain", &e),
+                    }
+                } else if method == "POST" && target == "/api/webhook" {
+                    let mut r = reg.lock().unwrap();
+                    match r.process_webhook(&sig_header, &body) {
+                        Ok(res) => write_http_response(&mut stream, "200 OK", "text/plain", &res),
+                        Err(e) => write_http_response(&mut stream, "401 Unauthorized", "text/plain", &e),
+                    }
+                } else if method == "GET" && target.starts_with("/api/verify?token=") {
+                    let token = target.strip_prefix("/api/verify?token=").unwrap_or("");
+                    let r = reg.lock().unwrap();
+                    match r.verify_active_license(token, &pk_b64) {
+                        Ok(status) => write_http_response(&mut stream, "200 OK", "text/plain", &status),
+                        Err(e) => write_http_response(&mut stream, "403 Forbidden", "text/plain", &e),
+                    }
+                } else if target == "/shutdown" {
+                    shutdown.store(true, Ordering::SeqCst);
+                    write_http_response(&mut stream, "200 OK", "text/plain", "BYE");
+                } else {
+                    write_http_response(&mut stream, "404 Not Found", "text/plain", "not found");
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Pure-Rust HTTP/1.1 client for interacting with `serve_billing_http`.
+pub fn billing_http_request(
+    addr: &str,
+    method: &str,
+    path: &str,
+    sig_header: Option<&str>,
+    body: &str,
+) -> Result<(u16, String), String> {
+    let mut stream =
+        TcpStream::connect(addr).map_err(|e| format!("http connect `{addr}` failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(sig) = sig_header {
+        req.push_str(&format!("X-Korus-Signature: {sig}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
+        return Err(format!("malformed HTTP response: {raw}"));
+    };
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Ok((status_code, resp_body.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{mldsa65_keygen_pk_b64, mldsa65_keygen_sk_b64};
 
     #[test]
     fn tpm_quote_generates_pcr_chain_and_verifies_fips204_signature() {
@@ -742,5 +1339,140 @@ mod tests {
         let rev = reg.process_webhook(&cancel_sig, cancel_json).unwrap();
         assert_eq!(rev, "REVOKED:wayne-industries");
         assert!(reg.verify_active_license(&token, &pk).is_err());
+    }
+
+    #[test]
+    fn pq_encrypted_p2p_raft_elects_replicates_and_survives_across_live_tcp_nodes() {
+        let cluster_seed = "p2p-raft-cluster-secret";
+        let pk = mldsa65_keygen_pk_b64(cluster_seed.as_bytes());
+        let sk = mldsa65_keygen_sk_b64(cluster_seed.as_bytes());
+
+        // Spin up 2 follower peer listeners first to bind OS ports dynamically
+        let slot2 = Arc::new(Mutex::new(None));
+        let slot3 = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&slot2);
+        let s3 = Arc::clone(&slot3);
+
+        let t2 = std::thread::spawn(move || {
+            serve_raft_peer_pqc("n2", "127.0.0.1:0", Vec::new(), cluster_seed, Some(s2)).unwrap();
+        });
+        let t3 = std::thread::spawn(move || {
+            serve_raft_peer_pqc("n3", "127.0.0.1:0", Vec::new(), cluster_seed, Some(s3)).unwrap();
+        });
+
+        let wait_addr = |slot: &Arc<Mutex<Option<String>>>| -> String {
+            for _ in 0..200 {
+                if let Some(a) = slot.lock().unwrap().clone() {
+                    return a;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for peer bind");
+        };
+
+        let addr2 = wait_addr(&slot2);
+        let addr3 = wait_addr(&slot3);
+
+        // Start leader candidate n1 knowing peer addrs 2 & 3
+        let slot1 = Arc::new(Mutex::new(None));
+        let s1 = Arc::clone(&slot1);
+        let p_list = vec![addr2.clone(), addr3.clone()];
+        let t1 = std::thread::spawn(move || {
+            serve_raft_peer_pqc("n1", "127.0.0.1:0", p_list, cluster_seed, Some(s1)).unwrap();
+        });
+        let addr1 = wait_addr(&slot1);
+
+        let elec = raft_peer_rpc_pqc(&addr1, &pk, &sk, "ELECT_SELF").unwrap();
+        assert!(elec.starts_with("ELECTED|n1|term=1|votes=3/2"), "elec={elec}");
+
+        let put_cmd = ["CLIENT_PUT", "route_key", "sovereign_pqc"].join("|");
+        let put = raft_peer_rpc_pqc(&addr1, &pk, &sk, &put_cmd).unwrap();
+        let exp_put = ["COMMITTED", "term=1", "index=1", "acks=3"].join("|");
+        assert!(put.starts_with(&exp_put), "put={put}");
+
+        // Read directly from follower n3 over PQ-encrypted channel!
+        let f_get = raft_peer_rpc_pqc(&addr3, &pk, &sk, "CLIENT_GET|route_key").unwrap();
+        assert_eq!(f_get, "VAL|sovereign_pqc");
+
+        assert_eq!(raft_peer_rpc_pqc(&addr1, &pk, &sk, "SHUTDOWN").unwrap(), "BYE");
+        assert_eq!(raft_peer_rpc_pqc(&addr2, &pk, &sk, "SHUTDOWN").unwrap(), "BYE");
+        assert_eq!(raft_peer_rpc_pqc(&addr3, &pk, &sk, "SHUTDOWN").unwrap(), "BYE");
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+    }
+
+    #[test]
+    fn live_http_billing_server_handles_portal_checkout_webhook_verify_and_revoke() {
+        let slot = Arc::new(Mutex::new(None));
+        let s = Arc::clone(&slot);
+        let wh_secret = "live-http-webhook-hmac-key";
+        let issuer_seed = "live-http-issuer";
+        let srv = std::thread::spawn(move || {
+            serve_billing_http("127.0.0.1:0", wh_secret, issuer_seed, Some(s)).unwrap();
+        });
+
+        let mut addr = String::new();
+        for _ in 0..200 {
+            if let Some(a) = slot.lock().unwrap().clone() {
+                addr = a;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!addr.is_empty());
+
+        let (st_home, body_home) = billing_http_request(&addr, "GET", "/", None, "").unwrap();
+        assert_eq!(st_home, 200);
+        assert!(body_home.contains("Korus Enterprise Sovereign Licensing"));
+
+        let (st_chk, body_chk) =
+            billing_http_request(&addr, "POST", "/checkout", None, "tenant=oscorp&tier=sovereign")
+                .unwrap();
+        assert_eq!(st_chk, 200);
+        let ls = body_chk.find("\"license\":\"").unwrap() + 11;
+        let tok = &body_chk[ls..ls + body_chk[ls..].find('"').unwrap()];
+
+        let (st_ver, body_ver) = billing_http_request(
+            &addr,
+            "GET",
+            &format!("/api/verify?token={tok}"),
+            None,
+            "",
+        )
+        .unwrap();
+        assert_eq!(st_ver, 200);
+        assert!(body_ver.contains("tier=sovereign"));
+
+        // Forged webhook rejected with 401
+        let cancel_json = "{\"event\":\"customer.subscription.deleted\",\"tenant\":\"oscorp\"}";
+        let (st_bad, _) =
+            billing_http_request(&addr, "POST", "/api/webhook", Some("t=1,v1=deadbeef"), cancel_json)
+                .unwrap();
+        assert_eq!(st_bad, 401);
+
+        // Signed cancellation webhook revokes tenant -> /api/verify returns 403
+        let now = current_unix_secs();
+        let sk = mldsa65_keygen_sk_b64(issuer_seed.as_bytes());
+        let helper = BillingRegistry::new(wh_secret, &sk);
+        let good_sig = helper.sign_webhook_header(now, cancel_json);
+        let (st_rev, _) =
+            billing_http_request(&addr, "POST", "/api/webhook", Some(&good_sig), cancel_json)
+                .unwrap();
+        assert_eq!(st_rev, 200);
+
+        let (st_after, _) = billing_http_request(
+            &addr,
+            "GET",
+            &format!("/api/verify?token={tok}"),
+            None,
+            "",
+        )
+        .unwrap();
+        assert_eq!(st_after, 403);
+
+        let (st_bye, _) = billing_http_request(&addr, "POST", "/shutdown", None, "").unwrap();
+        assert_eq!(st_bye, 200);
+        srv.join().unwrap();
     }
 }

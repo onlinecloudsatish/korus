@@ -5129,6 +5129,75 @@ impl Vm {
                 let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
                 Ok(Value::Str(korus_security::attest_cluster::billing_portal_html(&pk)))
             }
+            ("Billing", "http_request") => {
+                let addr = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let method_s = args.get(1).map(|v| v.to_string()).unwrap_or_else(|| "GET".into());
+                let path_s = args.get(2).map(|v| v.to_string()).unwrap_or_else(|| "/".into());
+                let sig = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let body = args.get(4).map(|v| v.to_string()).unwrap_or_default();
+                let sig_opt = if sig.is_empty() { None } else { Some(sig.as_str()) };
+                let (code, resp_body) = korus_security::attest_cluster::billing_http_request(
+                    &addr,
+                    &method_s,
+                    &path_s,
+                    sig_opt,
+                    &body,
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(format!("{code}|{resp_body}")))
+            }
+            ("Cluster", "pqc_rpc") => {
+                let addr = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let pk = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let sk = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let cmd = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let reply = korus_security::attest_cluster::raft_peer_rpc_pqc(
+                    &addr, &pk, &sk, &cmd,
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(reply))
+            }
+            ("Neural", "load_pretrained") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_else(|| "default".into());
+                let pre = korus_security::neural::PretrainedSecurityLm::build_default();
+                self.engine.bpe_tokenizers.lock().unwrap().insert(name.clone(), pre.tokenizer);
+                self.engine.neural_models.lock().unwrap().insert(name, pre.model);
+                Ok(Value::Bool(true))
+            }
+            ("Neural", "complete_pretrained") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_else(|| "default".into());
+                let prompt = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let max_new = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 6,
+                };
+                let tmap = self.engine.bpe_tokenizers.lock().unwrap();
+                let tok = tmap.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown pretrained tokenizer `{name}`"),
+                    line,
+                })?;
+                let mmap = self.engine.neural_models.lock().unwrap();
+                let model = mmap.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown pretrained Neural model `{name}`"),
+                    line,
+                })?;
+                let ids = tok.encode(&prompt);
+                let out_ids = model.generate_ids(&ids, max_new);
+                Ok(Value::Str(tok.decode(&out_ids)))
+            }
+            ("Neural", "accel_benchmark") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let iters = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 25,
+                };
+                let map = self.engine.neural_models.lock().unwrap();
+                let model = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Neural model `{name}`"),
+                    line,
+                })?;
+                Ok(Value::Float(model.accel_benchmark(&[1, 2, 3, 4], iters)))
+            }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {
                     return Err(RuntimeError {

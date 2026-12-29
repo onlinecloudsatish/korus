@@ -2161,9 +2161,12 @@ impl Checker {
             ("Boost", "feature_gains") => Type::List(Box::new(Type::Float)),
             ("Neural", "bpe_train") => Type::Int,
             ("Neural", "bpe_encode") | ("Neural", "generate") => Type::List(Box::new(Type::Int)),
-            ("Neural", "bpe_decode") => Type::Str,
-            ("Neural", "transformer_init") | ("Neural", "save") | ("Neural", "load") => Type::Bool,
-            ("Neural", "train_lm") => Type::Float,
+            ("Neural", "bpe_decode") | ("Neural", "complete_pretrained") => Type::Str,
+            ("Neural", "transformer_init")
+            | ("Neural", "save")
+            | ("Neural", "load")
+            | ("Neural", "load_pretrained") => Type::Bool,
+            ("Neural", "train_lm") | ("Neural", "accel_benchmark") => Type::Float,
             ("Shadow", "begin") | ("Shadow", "verify") => Type::Bool,
             ("Shadow", "write") => {
                 if args.iter().any(|t| t.contains_secret()) {
@@ -2192,7 +2195,8 @@ impl Checker {
             ("Cluster", "replicate")
             | ("Cluster", "read")
             | ("Cluster", "status")
-            | ("Cluster", "tcp_send") => Type::Str,
+            | ("Cluster", "tcp_send")
+            | ("Cluster", "pqc_rpc") => Type::Str,
             ("Billing", "init") => {
                 if args.iter().any(|t| t.contains_secret()) {
                     self.err(
@@ -2205,7 +2209,8 @@ impl Checker {
             ("Billing", "checkout")
             | ("Billing", "webhook_process")
             | ("Billing", "verify_active")
-            | ("Billing", "portal_html") => Type::Str,
+            | ("Billing", "portal_html")
+            | ("Billing", "http_request") => Type::Str,
             _ => {
                 self.err(span, format!("unknown capability call `{module}.{method}`"));
                 Type::Any

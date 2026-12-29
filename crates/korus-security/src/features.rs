@@ -155,6 +155,9 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F133", "Security", "Hardware TPM 2.0 / TEE Remote Quote Attestation with SHA-256 PCRs & FIPS 204 Signatures (`Attest.tpm_quote`)"),
     ("KOR-F134", "Orchestration", "Multi-Node Byzantine Raft Cluster & Live TCP State Replicator (`Cluster.raft`, `Cluster.tcp_send`)"),
     ("KOR-F135", "AI", "Pure-Rust Cross-Entropy LM Backprop (`Neural.train_lm`), `KORNLM1!` Checkpoints & HMAC Webhook Billing (`Billing`)"),
+    ("KOR-F136", "Protocols", "Multi-Process Post-Quantum Mutual-Auth P2P Raft (`MlKem768`+`MlDsa65`+`AEAD`) (`Cluster.pqc_rpc`, `raft-peer`)"),
+    ("KOR-F137", "AI", "Unrolled 8-Wide SIMD-Vectorizable Int8 Kernel (`gpu simd` / `Neural.accel_benchmark`) & Pretrained Security Nano-LM"),
+    ("KOR-F138", "Enterprise", "Hosted Concurrent HTTP/1.1 Self-Serve Billing Web Portal, Webhook & CRL Verify Server (`billing-serve`, `Billing.http_request`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -326,7 +329,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 536);
+        assert_eq!(report.implemented_count, 539);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

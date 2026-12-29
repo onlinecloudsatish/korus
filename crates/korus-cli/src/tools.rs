@@ -2273,9 +2273,134 @@ pub fn cmd_enterprise(args: &[String]) -> i32 {
                 }
             }
         }
+        "raft-peer" => {
+            let mut node_id = "n1".to_string();
+            let mut listen = "127.0.0.1:0".to_string();
+            let mut peers_csv = String::new();
+            let mut seed = "korus-raft-pqc".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--id" if i + 1 < args.len() => {
+                        node_id = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--peers" if i + 1 < args.len() => {
+                        peers_csv = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--seed" if i + 1 < args.len() => {
+                        seed = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise raft-peer` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            let peers: Vec<String> = peers_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Err(e) = korus_security::attest_cluster::serve_raft_peer_pqc(
+                &node_id,
+                &listen,
+                peers,
+                &seed,
+                None,
+            ) {
+                eprintln!("raft-peer error: {e}");
+                return 1;
+            }
+            0
+        }
+        "raft-rpc" => {
+            let mut addr = String::new();
+            let mut cmd = String::new();
+            let mut seed = "korus-raft-pqc".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--addr" if i + 1 < args.len() => {
+                        addr = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--cmd" if i + 1 < args.len() => {
+                        cmd = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--seed" if i + 1 < args.len() => {
+                        seed = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise raft-rpc` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if addr.is_empty() || cmd.is_empty() {
+                eprintln!("usage: korus enterprise raft-rpc --addr HOST:PORT --cmd RPC [--seed S]");
+                return 1;
+            }
+            let pk = korus_security::crypto::mldsa65_keygen_pk_b64(seed.as_bytes());
+            let sk = korus_security::crypto::mldsa65_keygen_sk_b64(seed.as_bytes());
+            match korus_security::attest_cluster::raft_peer_rpc_pqc(&addr, &pk, &sk, &cmd) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("raft-rpc failed: {e}");
+                    1
+                }
+            }
+        }
+        "billing-serve" => {
+            let mut listen = "127.0.0.1:0".to_string();
+            let mut wh_key = "korus-billing-hmac".to_string();
+            let mut seed = "korus-enterprise-authority".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--webhook-key" if i + 1 < args.len() => {
+                        wh_key = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--seed" if i + 1 < args.len() => {
+                        seed = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise billing-serve` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if let Err(e) = korus_security::attest_cluster::serve_billing_http(
+                &listen,
+                &wh_key,
+                &seed,
+                None,
+            ) {
+                eprintln!("billing-serve failed: {e}");
+                return 1;
+            }
+            0
+        }
         _ => {
             println!(
-                "korus enterprise — Open-Core Governance, IVF-ANN Index, Shadow-FS, Pre-Cognitive Prophecy, TPM Attest, Raft & Billing\n\
+                "korus enterprise — Open-Core Governance, IVF-ANN Index, Shadow-FS, Pre-Cognitive Prophecy, TPM Attest, P2P PQ-Raft & Billing\n\
                  \n\
                  SUBCOMMANDS:\n\
                    korus enterprise keygen [--seed SEED]\n\
@@ -2286,7 +2411,10 @@ pub fn cmd_enterprise(args: &[String]) -> i32 {
                    korus enterprise shadow-run --workspace DIR --stage REL (--content STR | --from FILE) [--commit]\n\
                    korus enterprise attest [PATH] [--nonce N] [--sk SK | --verify QUOTE --pk PK]\n\
                    korus enterprise cluster-serve --listen HOST:PORT [--name N] [--nodes n1,n2,n3]\n\
-                   korus enterprise billing-checkout --tenant NAME --tier <pro|enterprise|sovereign> [--webhook-key K] [--sk SK]"
+                   korus enterprise raft-peer --id ID --listen HOST:PORT [--peers P1,P2] [--seed S]\n\
+                   korus enterprise raft-rpc --addr HOST:PORT --cmd RPC [--seed S]\n\
+                   korus enterprise billing-checkout --tenant NAME --tier <pro|enterprise|sovereign> [--webhook-key K] [--sk SK]\n\
+                   korus enterprise billing-serve [--listen HOST:PORT] [--webhook-key K] [--seed S]"
             );
             0
         }

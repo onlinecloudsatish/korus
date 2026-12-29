@@ -529,7 +529,7 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 536"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 539"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
@@ -537,16 +537,17 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("KOR-F126"));
     assert!(feat_stdout.contains("KOR-F132"));
     assert!(feat_stdout.contains("KOR-F135"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #537 [KOR-NEXT-537]"));
+    assert!(feat_stdout.contains("KOR-F138"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #540 [KOR-NEXT-540]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (537) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (540) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 537"));
-    assert!(f_out.contains("Bounded While Iterations: 537"));
-    assert!(f_out.contains("Implemented & Verified  : 536"));
+    assert!(f_out.contains("Target Feature Capacity : 540"));
+    assert!(f_out.contains("Bounded While Iterations: 540"));
+    assert!(f_out.contains("Implemented & Verified  : 539"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -2541,6 +2542,135 @@ fn e2e_attest_raft_tcp_cluster_neural_lm_and_billing_portal() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_multi_process_pqc_raft_cluster_live_billing_http_and_pretrained_lm() {
+    use std::io::{BufRead, BufReader};
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_p2p_http_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let cluster_seed = "multi-proc-pqc-seed";
+
+    // Spawn 2 follower `korus enterprise raft-peer` OS processes first
+    let mut p2 = Command::new(bin)
+        .args(["enterprise", "raft-peer", "--id", "n2", "--listen", "127.0.0.1:0", "--seed", cluster_seed])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut p3 = Command::new(bin)
+        .args(["enterprise", "raft-peer", "--id", "n3", "--listen", "127.0.0.1:0", "--seed", cluster_seed])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let read_listen = |child: &mut std::process::Child, prefix: &str| -> String {
+        let out = child.stdout.take().unwrap();
+        let mut r = BufReader::new(out);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        let rest = line.trim().strip_prefix(prefix).unwrap_or_else(|| panic!("bad line: {line}"));
+        rest.split_whitespace().next().unwrap().to_string()
+    };
+
+    let addr2 = read_listen(&mut p2, "RAFT_PQC_LISTENING ");
+    let addr3 = read_listen(&mut p3, "RAFT_PQC_LISTENING ");
+    let peers_arg = format!("{addr2},{addr3}");
+
+    // Spawn leader candidate `n1` OS process connected to live peers n2 & n3
+    let mut p1 = Command::new(bin)
+        .args([
+            "enterprise",
+            "raft-peer",
+            "--id",
+            "n1",
+            "--listen",
+            "127.0.0.1:0",
+            "--peers",
+            &peers_arg,
+            "--seed",
+            cluster_seed,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let addr1 = read_listen(&mut p1, "RAFT_PQC_LISTENING ");
+
+    // Spawn live `korus enterprise billing-serve` HTTP/1.1 daemon process
+    let mut b_srv = Command::new(bin)
+        .args([
+            "enterprise",
+            "billing-serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--webhook-key",
+            "e2e-live-hmac",
+            "--seed",
+            "e2e-billing-issuer",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let b_addr = read_listen(&mut b_srv, "BILLING_HTTP_LISTENING ");
+
+    // Drive ALL 4 live OS daemons + Pretrained Nano-LM directly from a Korus workflow!
+    let kor_path = dir.join("p2p_and_billing.kor");
+    let kor_src = format!(
+        r#"fn main() -> Str {{
+    let pk = Enterprise.keygen_pk("{seed}")
+    let sk = Enterprise.keygen_sk("{seed}")
+
+    // 1. Multi-process Post-Quantum encrypted Raft consensus across 3 live OS processes
+    assert contains(Cluster.pqc_rpc("{a1}", pk, sk, "ELECT_SELF"), "ELECTED|n1|term=1|votes=3/2")
+    assert contains(Cluster.pqc_rpc("{a1}", pk, sk, "CLIENT_PUT|deploy|fips204_ok"), "COMMITTED|term=1|index=1|acks=3")
+    assert Cluster.pqc_rpc("{a3}", pk, sk, "CLIENT_GET|deploy") == "VAL|fips204_ok"
+    assert Cluster.pqc_rpc("{a1}", pk, sk, "SHUTDOWN") == "BYE"
+    assert Cluster.pqc_rpc("{a2}", pk, sk, "SHUTDOWN") == "BYE"
+    assert Cluster.pqc_rpc("{a3}", pk, sk, "SHUTDOWN") == "BYE"
+
+    // 2. Live concurrent Billing HTTP/1.1 portal + checkout + verify + shutdown
+    let home = Billing.http_request("{ba}", "GET", "/", "", "")
+    assert contains(home, "200|")
+    assert contains(home, "Korus Enterprise Sovereign Licensing")
+    let chk = Billing.http_request("{ba}", "POST", "/checkout", "", "tenant=massive-dynamic&tier=enterprise")
+    assert contains(chk, "200|")
+    assert contains(chk, "KORUS-LIC-V1")
+    let bye = Billing.http_request("{ba}", "POST", "/shutdown", "", "")
+    assert contains(bye, "200|BYE")
+
+    // 3. Built-in Pretrained Security Nano-LM + 8-wide unrolled Int8 accel benchmark
+    assert Neural.load_pretrained("sec")
+    let comp = Neural.complete_pretrained("sec", "audit=>", 4)
+    assert len(comp) > 0
+    assert Neural.accel_benchmark("sec", 10) > 10.0
+    "P2P-HTTP-NANO-OK"
+}}
+"#,
+        seed = cluster_seed,
+        a1 = addr1,
+        a2 = addr2,
+        a3 = addr3,
+        ba = b_addr,
+    );
+    fs::write(&kor_path, kor_src).unwrap();
+
+    let run_out = Command::new(bin).args(["run", kor_path.to_str().unwrap()]).output().unwrap();
+    let _ = p1.wait();
+    let _ = p2.wait();
+    let _ = p3.wait();
+    let _ = b_srv.wait();
+    assert!(
+        run_out.status.success(),
+        "p2p/http/nano workflow failed:\n{}\n{}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("P2P-HTTP-NANO-OK"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 
 

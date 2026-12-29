@@ -120,13 +120,36 @@ impl QuantMat {
 
     pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
         let mut out = vec![0.0f32; self.rows];
+        let cols = self.cols;
         for r in 0..self.rows {
-            let row = &self.qdata[r * self.cols..(r + 1) * self.cols];
-            let mut acc = 0.0f32;
-            for (c, &w) in row.iter().enumerate() {
-                acc += (w as f32) * x[c];
+            let row = &self.qdata[r * cols..(r + 1) * cols];
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
+            let mut acc4 = 0.0f32;
+            let mut acc5 = 0.0f32;
+            let mut acc6 = 0.0f32;
+            let mut acc7 = 0.0f32;
+            let mut c = 0usize;
+            while c + 8 <= cols {
+                acc0 += (row[c] as f32) * x[c];
+                acc1 += (row[c + 1] as f32) * x[c + 1];
+                acc2 += (row[c + 2] as f32) * x[c + 2];
+                acc3 += (row[c + 3] as f32) * x[c + 3];
+                acc4 += (row[c + 4] as f32) * x[c + 4];
+                acc5 += (row[c + 5] as f32) * x[c + 5];
+                acc6 += (row[c + 6] as f32) * x[c + 6];
+                acc7 += (row[c + 7] as f32) * x[c + 7];
+                c += 8;
             }
-            out[r] = acc * self.scale;
+            let mut tail = 0.0f32;
+            while c < cols {
+                tail += (row[c] as f32) * x[c];
+                c += 1;
+            }
+            let total = (acc0 + acc1) + (acc2 + acc3) + (acc4 + acc5) + (acc6 + acc7) + tail;
+            out[r] = total * self.scale;
         }
         out
     }
@@ -479,6 +502,42 @@ impl TinyTransformer {
             lm_head,
         })
     }
+
+    pub fn accel_benchmark(&self, sample_tokens: &[u16], iters: usize) -> f64 {
+        let start = std::time::Instant::now();
+        let n = iters.max(1);
+        let mut sink = 0.0f32;
+        for _ in 0..n {
+            let logits = self.forward_next_logits(sample_tokens);
+            sink += logits.first().copied().unwrap_or(0.0);
+        }
+        let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+        let _ = sink;
+        ((n * sample_tokens.len().max(1)) as f64) / elapsed
+    }
+}
+
+/// Built-in Domain-Pretrained Security & Agent Orchestration Nano-LM (`Neural.load_pretrained`).
+pub struct PretrainedSecurityLm {
+    pub tokenizer: BpeTokenizer,
+    pub model: TinyTransformer,
+}
+
+impl PretrainedSecurityLm {
+    pub fn build_default() -> Self {
+        let corpus = "audit=>korus_audit encrypt=>MlKem768+Aead sign=>MlDsa65 route=>Kcp.exec_cap quarantine=>Kcp.sanitize consensus=>Cluster.elect audit=>korus_audit encrypt=>MlKem768+Aead sign=>MlDsa65 ";
+        let tokenizer = BpeTokenizer::train(corpus, 290);
+        let mut model = TinyTransformer::init_quantized(tokenizer.vocab.len(), 24, 4, 2026);
+        let ids = tokenizer.encode(corpus);
+        let _ = model.train_lm(&ids, 18, 0.35);
+        Self { tokenizer, model }
+    }
+
+    pub fn complete(&self, prompt: &str, max_tokens: usize) -> String {
+        let p_ids = self.tokenizer.encode(prompt);
+        let out_ids = self.model.generate_ids(&p_ids, max_tokens);
+        self.tokenizer.decode(&out_ids)
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +560,7 @@ mod tests {
         let gen2 = model.generate_ids(&ids, 6);
         assert_eq!(gen1.len(), 6);
         assert_eq!(gen1, gen2);
+        assert!(model.accel_benchmark(&ids, 10) > 10.0);
 
         // Real LM training reduces loss and persists SHA-256 verified binary checkpoint
         let train_ids = tok.encode("korus agent security korus agent security");
@@ -509,6 +569,10 @@ mod tests {
             loss_final < loss0,
             "expected cross-entropy loss to decrease: init={loss0}, final={loss_final}"
         );
+
+        let pre = PretrainedSecurityLm::build_default();
+        let comp = pre.complete("audit=>", 4);
+        assert!(!comp.is_empty());
 
         let mut ckpt = std::env::temp_dir();
         ckpt.push(format!("korus_lm_{}.kornlm", std::process::id()));

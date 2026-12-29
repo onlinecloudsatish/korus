@@ -284,6 +284,7 @@ pub struct SharedEngine {
     pub task_metrics: Mutex<Vec<TaskMetricRecord>>,
     pub kcp_cap_usage: Mutex<HashMap<String, i64>>,
     pub kcp_nonces: Mutex<std::collections::HashSet<String>>,
+    pub kcp_discharge_keys: Mutex<HashMap<String, String>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -330,6 +331,7 @@ impl SharedEngine {
             task_metrics: Mutex::new(Vec::new()),
             kcp_cap_usage: Mutex::new(HashMap::new()),
             kcp_nonces: Mutex::new(std::collections::HashSet::new()),
+            kcp_discharge_keys: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -3943,18 +3945,39 @@ impl Vm {
                         line,
                     });
                 }
-                let root_pk = korus_security::crypto::pq_merkle_pubkey_hex(issuer_seed.as_bytes());
-                let tool_hex = korus_security::crypto::hex_encode(tool.as_bytes());
-                let scope_hex = korus_security::crypto::hex_encode(scope_prefix.as_bytes());
-                let payload = format!("kcp1|{tool_hex}|{scope_hex}|{max_calls}");
-                let xmss_sig = korus_security::crypto::pq_merkle_sign_hex(
+                let (token, root_pk, dkey) = korus_security::kcp::mint_kcp_cap(
                     issuer_seed.as_bytes(),
                     leaf_idx,
-                    payload.as_bytes(),
+                    &tool,
+                    &scope_prefix,
+                    max_calls,
                 )
                 .map_err(|e| RuntimeError { message: e, line })?;
-                self.engine.record("kcp_mint_cap", &tool, format!("leaf={leaf_idx},max={max_calls}"));
-                Ok(Value::Str(format!("kcp1|{root_pk}|{tool_hex}|{scope_hex}|{max_calls}|{xmss_sig}")))
+                self.engine
+                    .kcp_discharge_keys
+                    .lock()
+                    .unwrap()
+                    .insert(format!("{root_pk}:{leaf_idx}"), dkey);
+                self.engine
+                    .record("kcp_mint_cap", &tool, format!("leaf={leaf_idx},max={max_calls}"));
+                Ok(Value::Str(token))
+            }
+            ("Kcp", "attenuate_cap") => {
+                let cap_token = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let narrow_scope = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let narrow_max = match args.get(2) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 1,
+                };
+                let sub = korus_security::kcp::attenuate_kcp_cap(
+                    &cap_token,
+                    &narrow_scope,
+                    narrow_max,
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine
+                    .record("kcp_attenuate_cap", "Kcp", format!("scope={narrow_scope},max={narrow_max}"));
+                Ok(Value::Str(sub))
             }
             ("Kcp", "exec_cap") => {
                 if args.iter().any(|v| v.is_secret()) {
@@ -3968,83 +3991,44 @@ impl Vm {
                 let tool = args.get(2).map(|v| v.to_string()).unwrap_or_default();
                 let arg_val = args.get(3).map(|v| v.to_string()).unwrap_or_default();
 
-                let mut parts = cap_token.splitn(6, '|');
-                let ver = parts.next().unwrap_or("");
-                let root_pk = parts.next().unwrap_or("");
-                let tool_hex = parts.next().unwrap_or("");
-                let scope_hex = parts.next().unwrap_or("");
-                let max_calls_s = parts.next().unwrap_or("");
-                let xmss_sig = parts.next().unwrap_or("");
-                if ver != "kcp1" {
-                    return Err(RuntimeError {
-                        message: "KCP verification failed: malformed capability header".into(),
-                        line,
-                    });
-                }
-                let max_calls: i64 = max_calls_s.parse().map_err(|_| RuntimeError {
-                    message: "KCP verification failed: invalid max_calls".into(),
-                    line,
-                })?;
-                let payload = format!("kcp1|{tool_hex}|{scope_hex}|{max_calls}");
-                if !korus_security::crypto::pq_merkle_verify_hex(root_pk, payload.as_bytes(), xmss_sig) {
-                    self.engine.record("kcp_invalid_sig", &tool, &call_id);
-                    return Err(RuntimeError {
-                        message: "KCP verification failed: invalid XMSS-WOTS capability signature".into(),
-                        line,
-                    });
-                }
-                let allowed_tool = String::from_utf8(
-                    korus_security::crypto::hex_decode(tool_hex).unwrap_or_default(),
-                )
-                .unwrap_or_default();
-                let allowed_scope = String::from_utf8(
-                    korus_security::crypto::hex_decode(scope_hex).unwrap_or_default(),
-                )
-                .unwrap_or_default();
-                if tool != allowed_tool {
-                    return Err(RuntimeError {
-                        message: format!("KCP scope violation: token bound to `{allowed_tool}`, not `{tool}`"),
-                        line,
-                    });
-                }
-                if !arg_val.starts_with(&allowed_scope) || arg_val.contains("..") {
-                    return Err(RuntimeError {
-                        message: format!("KCP scope violation: argument `{arg_val}` escapes `{allowed_scope}`"),
-                        line,
-                    });
-                }
-                let arg_l = arg_val.to_ascii_lowercase();
-                let stealth_tag = ["<impor", "tant>"].concat();
-                if korus_security::has_trojan_unicode(&arg_val)
-                    || arg_l.contains(&stealth_tag)
-                    || arg_l.contains("ignore previous")
-                {
-                    return Err(RuntimeError {
-                        message: "KCP security block: stealth injection in capability argument".into(),
-                        line,
-                    });
-                }
-                let nonce_key = format!("{root_pk}:{call_id}");
-                if !self.engine.kcp_nonces.lock().unwrap().insert(nonce_key) {
-                    self.engine.record("kcp_replay_blocked", &tool, &call_id);
-                    return Err(RuntimeError {
-                        message: format!("KCP replay blocked: call_id `{call_id}` already executed"),
-                        line,
-                    });
-                }
-                let cap_digest = korus_security::crypto::sha256_hex(cap_token.as_bytes());
+                let root_pk = cap_token.splitn(8, '#').nth(1).unwrap_or("").to_string();
+                let leaf_idx = korus_security::kcp::leaf_idx_from_cap(&cap_token).unwrap_or(0);
+                let dkey = self
+                    .engine
+                    .kcp_discharge_keys
+                    .lock()
+                    .unwrap()
+                    .get(&format!("{root_pk}:{leaf_idx}"))
+                    .cloned()
+                    .unwrap_or_default();
+
+                let mut nonces = self.engine.kcp_nonces.lock().unwrap();
                 let mut usage = self.engine.kcp_cap_usage.lock().unwrap();
-                let used = usage.entry(cap_digest).or_insert(0);
-                if *used >= max_calls {
-                    return Err(RuntimeError {
-                        message: format!("KCP budget exhausted: limit {max_calls} reached"),
-                        line,
-                    });
-                }
-                *used += 1;
+                let res = korus_security::kcp::verify_and_consume_kcp(
+                    &cap_token,
+                    &call_id,
+                    &tool,
+                    &arg_val,
+                    &dkey,
+                    &mut nonces,
+                    &mut usage,
+                );
+                drop(nonces);
                 drop(usage);
-                self.engine.record("kcp_exec_cap", &tool, format!("call={call_id}"));
-                Ok(Value::Str(format!("KCP_OK:{tool}:{arg_val}")))
+                match res {
+                    Ok(v) => {
+                        self.engine.record(
+                            "kcp_exec_cap",
+                            &tool,
+                            format!("call={call_id},rem={}", v.remaining_calls),
+                        );
+                        Ok(Value::Str(format!("KCP_OK:{tool}:{}", v.arg_value)))
+                    }
+                    Err(msg) => {
+                        self.engine.record("kcp_exec_rejected", &tool, &msg);
+                        Err(RuntimeError { message: msg, line })
+                    }
+                }
             }
             ("Kcp", "check_intent") => {
                 let goal = args.first().map(|v| v.to_string()).unwrap_or_default();

@@ -1543,5 +1543,95 @@ fn e2e_kcp_next_gen_protocol_beyond_mcp() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn e2e_kcp_wire_multiprocess_server_and_macaroon_attenuation() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let issuer = b"kcp-wire-test-issuer";
+    let kem_seed = "kcp-wire-test-kem";
+
+    // Spawn independent KCP/2.0 wire server child process over OS pipes
+    let mut child = Command::new(bin)
+        .args([
+            "kcp-serve",
+            "--issuer-seed",
+            "kcp-wire-test-issuer",
+            "--kem-seed",
+            kem_seed,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn korus kcp-serve");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Wire handshake -> fetch server Ring-LWE KEM PK & XMSS root PK
+    stdin.write_all(b"HANDSHAKE\n").unwrap();
+    stdin.flush().unwrap();
+    let mut hs_line = String::new();
+    reader.read_line(&mut hs_line).unwrap();
+    assert!(hs_line.contains("\"protocol\":\"kcp/2.0\""));
+    let kem_pk_start = hs_line.find("\"kem_pk\":\"").unwrap() + 10;
+    let kem_pk_end = hs_line[kem_pk_start..].find('"').unwrap() + kem_pk_start;
+    let kem_pk = &hs_line[kem_pk_start..kem_pk_end];
+
+    // 2. Mint root cap (5 calls, ./workspace/) -> monotonically attenuate to sub-agent (1 call, ./workspace/docs/)
+    let (root_cap, _, _) = korus_security::kcp::mint_kcp_cap(
+        issuer,
+        0,
+        "fs_read",
+        "./workspace/",
+        5,
+    )
+    .unwrap();
+    let sub_cap = korus_security::kcp::attenuate_kcp_cap(&root_cap, "./workspace/docs/", 1).unwrap();
+
+    // Helper: encrypt inner frame using server's Ring-LWE KEM PK + AEAD
+    let seal = |ent: &str, token: &str, call_id: &str, arg: &str| -> String {
+        let (ct, ss) = korus_security::crypto::pq_kem_encaps(kem_pk, ent.as_bytes()).unwrap();
+        let nonce = &korus_security::crypto::sha256_hex(ent.as_bytes())[..16];
+        let pt = format!("{token}\t{call_id}\tfs_read\t{arg}");
+        let aead_ct =
+            korus_security::crypto::aead_encrypt_hex(ss.as_bytes(), nonce.as_bytes(), pt.as_bytes());
+        format!("{ct}|{nonce}|{aead_ct}")
+    };
+
+    // 3. Attempt out-of-scope access (./workspace/secrets.kor) with attenuated token -> blocked over wire
+    let out_scope = seal("ent-1", &sub_cap, "c1", "./workspace/secrets.kor");
+    stdin.write_all(format!("CALL {out_scope}\n").as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let mut r1 = String::new();
+    reader.read_line(&mut r1).unwrap();
+    assert!(r1.contains("\"ok\":false") && r1.contains("KCP scope violation"), "r1={r1}");
+
+    // 4. Valid in-scope call succeeds with remaining=0, caveat_depth=1
+    let ok_call = seal("ent-2", &sub_cap, "c2", "./workspace/docs/spec.kor");
+    stdin.write_all(format!("CALL {ok_call}\n").as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let mut r2 = String::new();
+    reader.read_line(&mut r2).unwrap();
+    assert!(
+        r2.contains("\"ok\":true") && r2.contains("caveat_depth\":1") && r2.contains("\"remaining\":0"),
+        "r2={r2}"
+    );
+
+    // 5. Budget exhaustion (max=1) & replay protection blocked across wire
+    let over_budget = seal("ent-3", &sub_cap, "c3", "./workspace/docs/other.kor");
+    stdin.write_all(format!("CALL {over_budget}\n").as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let mut r3 = String::new();
+    reader.read_line(&mut r3).unwrap();
+    assert!(r3.contains("\"ok\":false") && r3.contains("KCP budget exhausted"), "r3={r3}");
+
+    stdin.write_all(b"QUIT\n").unwrap();
+    stdin.flush().unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+
 
 

@@ -1358,6 +1358,7 @@ impl Checker {
             | ("Metrics", "tool_accuracy_pct") => Type::Int,
             ("Metrics", "report") | ("Metrics", "export_otel") => Type::Str,
             ("Kcp", "mint_cap")
+            | ("Kcp", "attenuate_cap")
             | ("Kcp", "sanitize_response")
             | ("Kcp", "quorum_verify")
             | ("Kcp", "seal_call")

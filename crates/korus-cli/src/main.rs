@@ -41,6 +41,7 @@ fn main() {
         "pkg" => tools::cmd_pkg(&args[2..]),
         "sandbox" => tools::cmd_sandbox(&args[2..]),
         "pq-audit" => tools::cmd_pq_audit(&args[2..]),
+        "kcp-serve" => tools::cmd_kcp_serve(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
         "help" | "--help" | "-h" => {
             print_help();
@@ -76,6 +77,7 @@ fn print_help() {
                                                   Run workflow inside simulated OS filesystem\n\
            korus sandbox <file.kor> [--out FILE]  Generate Linux seccomp, macOS Seatbelt & Windows ACL profiles\n\
            korus pkg <init|lock|verify> [dir]     Manage SHA-256 + XMSS-WOTS PQC signed package lockfiles\n\
+           korus kcp-serve [--issuer-seed S]      Start KCP/2.0 Ring-LWE + XMSS capability server on stdio\n\
            korus lsp                              Start JSON-RPC 2.0 Language Server on stdio\n\
            korus trace-view <trace.json>          Verify SHA-256 trace chain & render sequence diagram\n\
            korus disasm <file.kor>                Print compiled VM bytecode\n\

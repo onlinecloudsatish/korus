@@ -2,6 +2,7 @@ pub mod agentic;
 pub mod crypto;
 pub mod dataflow;
 pub mod features;
+pub mod kcp;
 pub mod languages;
 pub mod rules;
 

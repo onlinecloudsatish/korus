@@ -307,7 +307,8 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert contains(Metrics.export_otel("korus-suite"), "resourceSpans")
 
     let kcap = Kcp.mint_cap("kcp-example-issuer", 0, "scan_dir", "./examples/", 2)
-    assert contains(Kcp.exec_cap(kcap, "call-1", "scan_dir", "./examples/hello_agent.kor"), "KCP_OK:")
+    let ksub = Kcp.attenuate_cap(kcap, "./examples/hello", 1)
+    assert contains(Kcp.exec_cap(ksub, "call-1", "scan_dir", "./examples/hello_agent.kor"), "KCP_OK:")
     assert Kcp.check_intent("scan examples security", "scan_dir", "examples", 20)
     assert Kcp.sanitize_response("clean scan summary") == "clean scan summary"
     assert Kcp.quorum_verify(["ok", "bad", "ok"], 2) == "QUORUM_OK:ok"

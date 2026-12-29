@@ -1,12 +1,16 @@
 pub mod agentic;
+pub mod ann_rag;
 pub mod cfg;
 pub mod crypto;
 pub mod dataflow;
+pub mod enterprise;
 pub mod features;
+pub mod gbdt;
 pub mod kcp;
 pub mod languages;
 pub mod mcp_audit;
 pub mod mldsa65;
+pub mod neural;
 pub mod pqc_std;
 pub mod rules;
 pub mod wal;

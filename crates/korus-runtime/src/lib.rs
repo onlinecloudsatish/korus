@@ -291,6 +291,11 @@ pub struct SharedEngine {
     pub kcp_nonces: Mutex<std::collections::HashSet<String>>,
     pub kcp_discharge_keys: Mutex<HashMap<String, String>>,
     pub wal_log: Mutex<Option<korus_security::wal::WalLog>>,
+    pub ann_indexes: Mutex<HashMap<String, korus_security::ann_rag::AnnIndex>>,
+    pub boost_models: Mutex<HashMap<String, korus_security::gbdt::GbdtModel>>,
+    pub bpe_tokenizers: Mutex<HashMap<String, korus_security::neural::BpeTokenizer>>,
+    pub neural_models: Mutex<HashMap<String, korus_security::neural::TinyTransformer>>,
+    pub shadow_workspaces: Mutex<HashMap<String, korus_security::enterprise::ShadowWorkspace>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -339,6 +344,11 @@ impl SharedEngine {
             kcp_nonces: Mutex::new(std::collections::HashSet::new()),
             kcp_discharge_keys: Mutex::new(HashMap::new()),
             wal_log: Mutex::new(None),
+            ann_indexes: Mutex::new(HashMap::new()),
+            boost_models: Mutex::new(HashMap::new()),
+            bpe_tokenizers: Mutex::new(HashMap::new()),
+            neural_models: Mutex::new(HashMap::new()),
+            shadow_workspaces: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -4453,6 +4463,448 @@ impl Vm {
                 let lo = int_at(2);
                 let hi = int_at(3);
                 Ok(Value::Bool(vmin <= vmax && vmin >= lo && vmax <= hi))
+            }
+            ("Ann", "create") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let buckets = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 16,
+                };
+                self.engine
+                    .ann_indexes
+                    .lock()
+                    .unwrap()
+                    .insert(name, korus_security::ann_rag::AnnIndex::new(buckets));
+                Ok(Value::Bool(true))
+            }
+            ("Ann", "upsert") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot be indexed into Ann.upsert".into(),
+                        line,
+                    });
+                }
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let id = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let text = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.ann_indexes.lock().unwrap();
+                let idx = map
+                    .entry(name)
+                    .or_insert_with(|| korus_security::ann_rag::AnnIndex::new(16));
+                idx.upsert(&id, &id, &text);
+                Ok(Value::Bool(true))
+            }
+            ("Ann", "ingest_dir") => {
+                if args.get(1).is_some_and(|v| v.is_tainted()) {
+                    return Err(RuntimeError {
+                        message: "taint error: tainted directory cannot flow into Ann.ingest_dir".into(),
+                        line,
+                    });
+                }
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let dir = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let chunk_size = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n >= 16 => *n as usize,
+                    _ => 400,
+                };
+                let new_idx = korus_security::ann_rag::ingest_directory(
+                    Path::new(&dir),
+                    16,
+                    chunk_size,
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                let count = new_idx.len();
+                self.engine.ann_indexes.lock().unwrap().insert(name, new_idx);
+                Ok(Value::Int(count as i64))
+            }
+            ("Ann", "search") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let query = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let top_k = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 5,
+                };
+                let map = self.engine.ann_indexes.lock().unwrap();
+                let out = if let Some(idx) = map.get(&name) {
+                    idx.search(&query, top_k, 4)
+                        .into_iter()
+                        .map(|h| {
+                            Value::Str(format!("{} | {:.4} | {}", h.doc_id, h.score, h.snippet))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(Value::List(out))
+            }
+            ("Ann", "len") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let n = self
+                    .engine
+                    .ann_indexes
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .map(|idx| idx.len())
+                    .unwrap_or(0);
+                Ok(Value::Int(n as i64))
+            }
+            ("Ann", "save") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let path = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.ann_indexes.lock().unwrap();
+                let idx = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Ann index `{name}`"),
+                    line,
+                })?;
+                idx.save_binary(Path::new(&path))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Bool(true))
+            }
+            ("Ann", "load") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let path = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let idx = korus_security::ann_rag::AnnIndex::load_binary(Path::new(&path))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                let len = idx.len();
+                self.engine.ann_indexes.lock().unwrap().insert(name, idx);
+                Ok(Value::Int(len as i64))
+            }
+            ("Boost", "train_reg") | ("Boost", "train_bin") => {
+                let to_f64 = |v: &Value| -> Option<f64> {
+                    match v.untaint() {
+                        Value::Float(x) => Some(*x),
+                        Value::Int(n) => Some(*n as f64),
+                        _ => None,
+                    }
+                };
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mut x_rows: Vec<Vec<f64>> = Vec::new();
+                if let Some(Value::List(rows)) = args.get(1).map(|v| v.untaint()) {
+                    for r in rows {
+                        if let Value::List(cols) = r.untaint() {
+                            let row: Vec<f64> = cols.iter().filter_map(to_f64).collect();
+                            x_rows.push(row);
+                        }
+                    }
+                }
+                let y_vals: Vec<f64> = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::List(items)) => items.iter().filter_map(to_f64).collect(),
+                    _ => Vec::new(),
+                };
+                let rounds = match args.get(3).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 12,
+                };
+                let lr = args.get(4).and_then(to_f64).unwrap_or(0.2);
+                let obj = if method == "train_bin" {
+                    korus_security::gbdt::BoostObjective::BinaryLogistic
+                } else {
+                    korus_security::gbdt::BoostObjective::RegressionL2
+                };
+                let model =
+                    korus_security::gbdt::GbdtModel::train(&x_rows, &y_vals, obj, rounds, lr, 2, 0.1)
+                        .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.boost_models.lock().unwrap().insert(name, model);
+                Ok(Value::Bool(true))
+            }
+            ("Boost", "predict") => {
+                let to_f64 = |v: &Value| -> Option<f64> {
+                    match v.untaint() {
+                        Value::Float(x) => Some(*x),
+                        Value::Int(n) => Some(*n as f64),
+                        _ => None,
+                    }
+                };
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let feat: Vec<f64> = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::List(items)) => items.iter().filter_map(to_f64).collect(),
+                    _ => Vec::new(),
+                };
+                let map = self.engine.boost_models.lock().unwrap();
+                let model = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Boost model `{name}`"),
+                    line,
+                })?;
+                Ok(Value::Float(model.predict(&feat)))
+            }
+            ("Boost", "feature_gains") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.boost_models.lock().unwrap();
+                let model = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Boost model `{name}`"),
+                    line,
+                })?;
+                Ok(Value::List(
+                    model.feature_gains.iter().copied().map(Value::Float).collect(),
+                ))
+            }
+            ("Neural", "bpe_train") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let corpus: Vec<String> = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::List(items)) => items.iter().map(|v| v.to_string()).collect(),
+                    Some(other) => vec![other.to_string()],
+                    _ => Vec::new(),
+                };
+                let vocab_size = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n >= 256 => *n as usize,
+                    _ => 320,
+                };
+                let joined = corpus.join(" ");
+                let tok = korus_security::neural::BpeTokenizer::train(&joined, vocab_size);
+                let sz = tok.vocab.len();
+                self.engine.bpe_tokenizers.lock().unwrap().insert(name, tok);
+                Ok(Value::Int(sz as i64))
+            }
+            ("Neural", "bpe_encode") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let text = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.bpe_tokenizers.lock().unwrap();
+                let tok = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown BPE tokenizer `{name}`"),
+                    line,
+                })?;
+                Ok(Value::List(
+                    tok.encode(&text)
+                        .into_iter()
+                        .map(|id| Value::Int(id as i64))
+                        .collect(),
+                ))
+            }
+            ("Neural", "bpe_decode") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ids: Vec<u16> = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::List(items)) => items
+                        .iter()
+                        .filter_map(|v| match v.untaint() {
+                            Value::Int(n) => u16::try_from(*n).ok(),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let map = self.engine.bpe_tokenizers.lock().unwrap();
+                let tok = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown BPE tokenizer `{name}`"),
+                    line,
+                })?;
+                Ok(Value::Str(tok.decode(&ids)))
+            }
+            ("Neural", "transformer_init") => {
+                let int_arg = |i: usize, def: usize| -> usize {
+                    match args.get(i).map(|v| v.untaint()) {
+                        Some(Value::Int(n)) if *n > 0 => *n as usize,
+                        _ => def,
+                    }
+                };
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let vocab = int_arg(1, 320);
+                let dim = int_arg(2, 32);
+                let heads = if args.len() >= 6 { int_arg(4, 4) } else { int_arg(3, 4) };
+                let seed_idx = if args.len() >= 6 { 5 } else { 4 };
+                let seed = match args.get(seed_idx).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) => *n as u64,
+                    _ => 42,
+                };
+                let model = korus_security::neural::TinyTransformer::init_quantized(
+                    vocab, dim, heads, seed,
+                );
+                self.engine.neural_models.lock().unwrap().insert(name, model);
+                Ok(Value::Bool(true))
+            }
+            ("Neural", "generate") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let prompt: Vec<u16> = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::List(items)) => items
+                        .iter()
+                        .filter_map(|v| match v.untaint() {
+                            Value::Int(n) => u16::try_from(*n).ok(),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let max_new = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 8,
+                };
+                let map = self.engine.neural_models.lock().unwrap();
+                let model = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Neural model `{name}`"),
+                    line,
+                })?;
+                let out = model.generate_ids(&prompt, max_new);
+                Ok(Value::List(
+                    out.into_iter().map(|id| Value::Int(id as i64)).collect(),
+                ))
+            }
+            ("Shadow", "begin") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let root = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ws = korus_security::enterprise::ShadowWorkspace::begin(Path::new(&root), &id)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.shadow_workspaces.lock().unwrap().insert(id, ws);
+                Ok(Value::Bool(true))
+            }
+            ("Shadow", "write") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Shadow.write".into(),
+                        line,
+                    });
+                }
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let rel = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let content = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.shadow_workspaces.lock().unwrap();
+                let ws = map.get_mut(&id).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Shadow workspace `{id}`"),
+                    line,
+                })?;
+                ws.write_file(&rel, &content)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Bool(true))
+            }
+            ("Shadow", "diff") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.shadow_workspaces.lock().unwrap();
+                let ws = map.get(&id).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Shadow workspace `{id}`"),
+                    line,
+                })?;
+                let d = ws.diff();
+                Ok(Value::Str(format!(
+                    "files={} +{} -{} sha256={}\n{}",
+                    d.files_changed, d.added_lines, d.removed_lines, d.manifest_sha256, d.unified_diff
+                )))
+            }
+            ("Shadow", "verify") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.shadow_workspaces.lock().unwrap();
+                let ws = map.get(&id).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Shadow workspace `{id}`"),
+                    line,
+                })?;
+                Ok(Value::Bool(ws.verify_gate().passed))
+            }
+            ("Shadow", "commit") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.shadow_workspaces.lock().unwrap();
+                let ws = map.get_mut(&id).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Shadow workspace `{id}`"),
+                    line,
+                })?;
+                let receipt = ws.commit().map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(receipt.manifest_sha256))
+            }
+            ("Shadow", "rollback") => {
+                let id = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.shadow_workspaces.lock().unwrap();
+                let ws = map.get_mut(&id).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Shadow workspace `{id}`"),
+                    line,
+                })?;
+                let discarded = ws.rollback().map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Int(discarded as i64))
+            }
+            ("Prophecy", "forecast") => {
+                let target = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let rep = korus_security::enterprise::prophecy_forecast(Path::new(&target))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(rep.format_summary()))
+            }
+            ("Prophecy", "score_30d") | ("Prophecy", "score_90d") | ("Prophecy", "score_365d") => {
+                let target = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let rep = korus_security::enterprise::prophecy_forecast(Path::new(&target))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                let val = match method {
+                    "score_30d" => rep.risk_score_30d,
+                    "score_90d" => rep.risk_score_90d,
+                    _ => rep.risk_score_365d,
+                };
+                Ok(Value::Float(val))
+            }
+            ("Prophecy", "sign_cert") => {
+                let target = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let sk = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let rep = korus_security::enterprise::prophecy_forecast(Path::new(&target))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                let (payload, sig) = korus_security::enterprise::sign_prophecy_report(
+                    &rep,
+                    &sk,
+                    b"korus-prophecy-rnd",
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(format!("{payload}||{sig}")))
+            }
+            ("Prophecy", "verify_cert") => {
+                let cert = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let pk = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ok = if let Some((payload, sig)) = cert.split_once("||") {
+                    korus_security::enterprise::verify_prophecy_cert(payload, &pk, sig)
+                } else {
+                    false
+                };
+                Ok(Value::Bool(ok))
+            }
+            ("Enterprise", "keygen_pk") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::mldsa65_keygen_pk_b64(
+                    seed.as_bytes(),
+                )))
+            }
+            ("Enterprise", "keygen_sk") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::mldsa65_keygen_sk_b64(
+                    seed.as_bytes(),
+                )))
+            }
+            ("Enterprise", "mint_license") => {
+                let tenant = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let tier_s = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ttl_days = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as u64,
+                    _ => 30,
+                };
+                let sk = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let tier = korus_security::enterprise::LicenseTier::parse(&tier_s)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                let now = korus_security::enterprise::current_unix_secs();
+                let token = korus_security::enterprise::mint_license(
+                    &tenant,
+                    tier,
+                    now,
+                    ttl_days,
+                    None,
+                    None,
+                    &sk,
+                    format!("{tenant}:{now}").as_bytes(),
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(token))
+            }
+            ("Enterprise", "verify_license") => {
+                let token = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let pk = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ok = korus_security::enterprise::verify_license(&token, &pk, None).is_ok();
+                Ok(Value::Bool(ok))
+            }
+            ("Enterprise", "check_quota") => {
+                let token = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let pk = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let req_agents = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n >= 0 => *n as u32,
+                    _ => 0,
+                };
+                let req_nodes = match args.get(3).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n >= 0 => *n as u32,
+                    _ => 0,
+                };
+                let ok = match korus_security::enterprise::verify_license(&token, &pk, None) {
+                    Ok(v) => korus_security::enterprise::check_quota(&v, req_agents, req_nodes).is_ok(),
+                    Err(_) => false,
+                };
+                Ok(Value::Bool(ok))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

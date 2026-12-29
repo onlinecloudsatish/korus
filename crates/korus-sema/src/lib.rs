@@ -1396,6 +1396,12 @@ impl Checker {
                         | "MlDsa65"
                         | "Receipt"
                         | "Verify"
+                        | "Ann"
+                        | "Boost"
+                        | "Neural"
+                        | "Shadow"
+                        | "Prophecy"
+                        | "Enterprise"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -2125,6 +2131,56 @@ impl Checker {
                 }
                 Type::Bool
             }
+            ("Ann", "create") | ("Ann", "save") => Type::Bool,
+            ("Ann", "upsert") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot be indexed into `Ann.upsert`",
+                    );
+                }
+                Type::Bool
+            }
+            ("Ann", "ingest_dir") => {
+                self.require_capability("Fs", span);
+                if args.get(1).is_some_and(|t| t.contains_taint()) {
+                    self.err(
+                        span,
+                        "taint violation: Tainted directory cannot flow into `Ann.ingest_dir` without `Security.sanitize_path(...)`",
+                    );
+                }
+                Type::Int
+            }
+            ("Ann", "search") => Type::List(Box::new(Type::Str)),
+            ("Ann", "len") | ("Ann", "load") => Type::Int,
+            ("Boost", "train_reg") | ("Boost", "train_bin") => Type::Bool,
+            ("Boost", "predict") => Type::Float,
+            ("Boost", "feature_gains") => Type::List(Box::new(Type::Float)),
+            ("Neural", "bpe_train") => Type::Int,
+            ("Neural", "bpe_encode") | ("Neural", "generate") => Type::List(Box::new(Type::Int)),
+            ("Neural", "bpe_decode") => Type::Str,
+            ("Neural", "transformer_init") => Type::Bool,
+            ("Shadow", "begin") | ("Shadow", "verify") => Type::Bool,
+            ("Shadow", "write") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Shadow.write`",
+                    );
+                }
+                Type::Bool
+            }
+            ("Shadow", "diff") | ("Shadow", "commit") => Type::Str,
+            ("Shadow", "rollback") => Type::Int,
+            ("Prophecy", "forecast") | ("Prophecy", "sign_cert") => Type::Str,
+            ("Prophecy", "score_30d") | ("Prophecy", "score_90d") | ("Prophecy", "score_365d") => {
+                Type::Float
+            }
+            ("Prophecy", "verify_cert") => Type::Bool,
+            ("Enterprise", "keygen_pk")
+            | ("Enterprise", "keygen_sk")
+            | ("Enterprise", "mint_license") => Type::Str,
+            ("Enterprise", "verify_license") | ("Enterprise", "check_quota") => Type::Bool,
             _ => {
                 self.err(span, format!("unknown capability call `{module}.{method}`"));
                 Type::Any

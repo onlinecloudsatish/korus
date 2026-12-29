@@ -146,6 +146,12 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F124", "Compiler", "Expanded Native C99 AOT Backend: Structs, String Ops, Guard, Pure-C99 SHA-256 & Verify Lowering"),
     ("KOR-F125", "Verification", "Relational Difference-Bound Graph, Non-Linear Square Sign Prover & Official NIST ACVP/HPKE-PQ Byte-Exact KATs"),
     ("KOR-F126", "Protocols", "Bidirectional AEAD KCP Wire Encryption (CALL_ENC/RESP_ENC) & C99 AOT Bounds-Checked Lists + String Concat"),
+    ("KOR-F127", "AI", "Pure-Rust IVF-ANN Vector Store, Binary LSH Routing & SHA-256 Binary Persistence (`Ann`)"),
+    ("KOR-F128", "ML", "Pure-Rust Second-Order Histogram Gradient Boosted Decision Trees (`Boost`)"),
+    ("KOR-F129", "AI", "Pure-Rust Trainable BPE Tokenizer & Quantized Int8 RoPE/RMSNorm/SwiGLU Transformer (`Neural`)"),
+    ("KOR-F130", "Sandbox", "Speculative Shadow-FS Side-Effect Shadow Diff & Strict Security Pre-Commit Gate (`Shadow.diff`)"),
+    ("KOR-F131", "Prophecy", "Pre-Cognitive Future Cascade Simulator (GBDT + Monte Carlo CVaR95 + FIPS 204 Certificate) (`Prophecy`)"),
+    ("KOR-F132", "Enterprise", "Open-Core Enterprise FIPS 204 ML-DSA-65 Tiered Subscription Licensing & Governance (`Enterprise`, `korus enterprise`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -315,7 +321,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 527);
+        assert_eq!(report.implemented_count, 533);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

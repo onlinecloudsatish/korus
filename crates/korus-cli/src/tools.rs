@@ -1726,4 +1726,404 @@ pub fn cmd_kcp_serve(args: &[String]) -> i32 {
     0
 }
 
-
+pub fn cmd_enterprise(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    match sub {
+        "keygen" => {
+            let mut seed = "korus-enterprise-authority".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--seed" && i + 1 < args.len() {
+                    seed = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    eprintln!("unknown `korus enterprise keygen` flag `{}`", args[i]);
+                    return 1;
+                }
+            }
+            let pk = korus_security::crypto::mldsa65_keygen_pk_b64(seed.as_bytes());
+            let sk = korus_security::crypto::mldsa65_keygen_sk_b64(seed.as_bytes());
+            println!("{{\"algorithm\":\"FIPS-204-ML-DSA-65\",\"pk_b64\":\"{pk}\",\"sk_b64\":\"{sk}\"}}");
+            0
+        }
+        "license-mint" => {
+            let mut tenant = String::new();
+            let mut tier_s = "pro".to_string();
+            let mut ttl_days = 365u64;
+            let mut agents: Option<u32> = None;
+            let mut nodes: Option<u32> = None;
+            let mut sk = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tenant" if i + 1 < args.len() => {
+                        tenant = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--tier" if i + 1 < args.len() => {
+                        tier_s = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--ttl-days" if i + 1 < args.len() => {
+                        ttl_days = args[i + 1].parse().unwrap_or(365);
+                        i += 2;
+                    }
+                    "--agents" if i + 1 < args.len() => {
+                        agents = args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--nodes" if i + 1 < args.len() => {
+                        nodes = args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--sk" if i + 1 < args.len() => {
+                        sk = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise license-mint` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if tenant.is_empty() || sk.is_empty() {
+                eprintln!("usage: korus enterprise license-mint --tenant NAME --tier <community|pro|enterprise|sovereign> --sk SK_B64 [--ttl-days N] [--agents N] [--nodes N]");
+                return 1;
+            }
+            let tier = match korus_security::enterprise::LicenseTier::parse(&tier_s) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("enterprise license error: {e}");
+                    return 1;
+                }
+            };
+            let now = korus_security::enterprise::current_unix_secs();
+            let nonce_seed = format!("{tenant}:{}:{now}", tier.as_str());
+            match korus_security::enterprise::mint_license(
+                &tenant,
+                tier,
+                now,
+                ttl_days,
+                agents,
+                nodes,
+                &sk,
+                nonce_seed.as_bytes(),
+            ) {
+                Ok(tok) => {
+                    println!("{tok}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("license mint failed: {e}");
+                    1
+                }
+            }
+        }
+        "license-verify" => {
+            let mut token = String::new();
+            let mut pk = String::new();
+            let mut req_agents = 0u32;
+            let mut req_nodes = 0u32;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--token" if i + 1 < args.len() => {
+                        token = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--pk" if i + 1 < args.len() => {
+                        pk = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--agents" if i + 1 < args.len() => {
+                        req_agents = args[i + 1].parse().unwrap_or(0);
+                        i += 2;
+                    }
+                    "--nodes" if i + 1 < args.len() => {
+                        req_nodes = args[i + 1].parse().unwrap_or(0);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise license-verify` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if token.is_empty() || pk.is_empty() {
+                eprintln!("usage: korus enterprise license-verify --token TOKEN --pk PK_B64 [--agents N] [--nodes N]");
+                return 1;
+            }
+            let verified = match korus_security::enterprise::verify_license(&token, &pk, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("INVALID LICENSE: {e}");
+                    return 2;
+                }
+            };
+            if let Err(e) = korus_security::enterprise::check_quota(&verified, req_agents, req_nodes) {
+                eprintln!("QUOTA DENIED: {e}");
+                return 2;
+            }
+            println!(
+                "VALID tenant={} tier={} max_agents={} max_nodes={} pqc_federation={} expires={}",
+                verified.tenant,
+                verified.tier.as_str(),
+                verified.max_agents,
+                verified.max_nodes,
+                verified.pqc_federation_enabled,
+                verified.expires_unix
+            );
+            0
+        }
+        "index" => {
+            if args.len() < 2 {
+                eprintln!("usage: korus enterprise index <dir> [--out FILE.korann] [--buckets N] [--chunk N] [--query Q] [--top K]");
+                return 1;
+            }
+            let dir = &args[1];
+            let mut out_path: Option<String> = None;
+            let mut buckets = 16usize;
+            let mut chunk = 400usize;
+            let mut query: Option<String> = None;
+            let mut top_k = 5usize;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" if i + 1 < args.len() => {
+                        out_path = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--buckets" if i + 1 < args.len() => {
+                        buckets = args[i + 1].parse().unwrap_or(16);
+                        i += 2;
+                    }
+                    "--chunk" if i + 1 < args.len() => {
+                        chunk = args[i + 1].parse().unwrap_or(400);
+                        i += 2;
+                    }
+                    "--query" if i + 1 < args.len() => {
+                        query = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--top" if i + 1 < args.len() => {
+                        top_k = args[i + 1].parse().unwrap_or(5);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise index` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            let idx = match korus_security::ann_rag::ingest_directory(Path::new(dir), buckets, chunk) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    eprintln!("enterprise index failed: {e}");
+                    return 1;
+                }
+            };
+            println!("Indexed {} chunks into {} IVF-ANN buckets from `{dir}`", idx.len(), buckets);
+            if let Some(ref file) = out_path {
+                if let Err(e) = idx.save_binary(Path::new(file)) {
+                    eprintln!("save index `{file}` failed: {e}");
+                    return 1;
+                }
+                println!("Saved SHA-256 verified binary index -> {file}");
+            }
+            if let Some(ref q) = query {
+                for (rank, hit) in idx.search(q, top_k, 4).iter().enumerate() {
+                    println!("  #{}: [score={:.4}] {} ({}) :: {}", rank + 1, hit.score, hit.doc_id, hit.source, hit.snippet);
+                }
+            }
+            0
+        }
+        "prophecy" => {
+            if args.len() < 2 {
+                eprintln!("usage: korus enterprise prophecy <path> [--sk SK_B64] [--strict-max SCORE] | --verify-cert CERT --pk PK_B64");
+                return 1;
+            }
+            let mut verify_cert: Option<String> = None;
+            let mut pk: Option<String> = None;
+            let mut sk: Option<String> = None;
+            let mut strict_max: Option<f64> = None;
+            let mut target = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sk" if i + 1 < args.len() => {
+                        sk = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--pk" if i + 1 < args.len() => {
+                        pk = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--verify-cert" if i + 1 < args.len() => {
+                        verify_cert = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--strict-max" if i + 1 < args.len() => {
+                        strict_max = args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    other if !other.starts_with("--") && target.is_empty() => {
+                        target = other.to_string();
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise prophecy` argument `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if let Some(cert) = verify_cert {
+                let Some(pk_b64) = pk else {
+                    eprintln!("--verify-cert requires --pk PK_B64");
+                    return 1;
+                };
+                if let Some((payload, sig)) = cert.split_once("||") {
+                    if korus_security::enterprise::verify_prophecy_cert(payload, &pk_b64, sig) {
+                        println!("PROPHECY CERT VALID: {payload}");
+                        return 0;
+                    }
+                }
+                eprintln!("PROPHECY CERT INVALID");
+                return 2;
+            }
+            if target.is_empty() {
+                target = ".".to_string();
+            }
+            let report = match korus_security::enterprise::prophecy_forecast(Path::new(&target)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("prophecy error: {e}");
+                    return 1;
+                }
+            };
+            print!("{}", report.format_summary());
+            if let Some(sk_b64) = sk {
+                match korus_security::enterprise::sign_prophecy_report(
+                    &report,
+                    &sk_b64,
+                    b"korus-prophecy-cli",
+                ) {
+                    Ok((payload, sig)) => println!("CERT {payload}||{sig}"),
+                    Err(e) => {
+                        eprintln!("prophecy signing failed: {e}");
+                        return 1;
+                    }
+                }
+            }
+            if let Some(limit) = strict_max {
+                if report.risk_score_90d > limit {
+                    eprintln!(
+                        "PROPHECY GATE BLOCKED: 90d risk {:.2} exceeds --strict-max {:.2}",
+                        report.risk_score_90d, limit
+                    );
+                    return 2;
+                }
+            }
+            0
+        }
+        "shadow-run" => {
+            let mut workspace = ".".to_string();
+            let mut rel_path = String::new();
+            let mut content = String::new();
+            let mut content_file: Option<String> = None;
+            let mut do_commit = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--workspace" if i + 1 < args.len() => {
+                        workspace = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--stage" if i + 1 < args.len() => {
+                        rel_path = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--content" if i + 1 < args.len() => {
+                        content = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--from" if i + 1 < args.len() => {
+                        content_file = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--commit" => {
+                        do_commit = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise shadow-run` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if rel_path.is_empty() || (content.is_empty() && content_file.is_none()) {
+                eprintln!("usage: korus enterprise shadow-run --workspace DIR --stage REL_PATH (--content STR | --from FILE) [--commit]");
+                return 1;
+            }
+            if let Some(ref fpath) = content_file {
+                match std::fs::read_to_string(fpath) {
+                    Ok(c) => content = c,
+                    Err(e) => {
+                        eprintln!("shadow-run failed reading `{fpath}`: {e}");
+                        return 1;
+                    }
+                }
+            }
+            let mut ws = match korus_security::enterprise::ShadowWorkspace::begin(
+                Path::new(&workspace),
+                "cli-shadow",
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("shadow begin failed: {e}");
+                    return 1;
+                }
+            };
+            if let Err(e) = ws.write_file(&rel_path, &content) {
+                eprintln!("shadow write failed: {e}");
+                return 1;
+            }
+            let diff = ws.diff();
+            println!(
+                "SHADOW DIFF files={} +{} -{} manifest_sha256={}\n{}",
+                diff.files_changed, diff.added_lines, diff.removed_lines, diff.manifest_sha256, diff.unified_diff
+            );
+            let gate = ws.verify_gate();
+            println!("SHADOW GATE: {}", gate.summary);
+            if !gate.passed {
+                let _ = ws.rollback();
+                return 2;
+            }
+            if do_commit {
+                match ws.commit() {
+                    Ok(rec) => println!("COMMITTED {} file(s), sha256={}", rec.committed_files, rec.manifest_sha256),
+                    Err(e) => {
+                        eprintln!("shadow commit failed: {e}");
+                        return 2;
+                    }
+                }
+            } else {
+                let _ = ws.rollback();
+            }
+            0
+        }
+        _ => {
+            println!(
+                "korus enterprise — Open-Core Governance, IVF-ANN Index, Shadow-FS & Pre-Cognitive Prophecy\n\
+                 \n\
+                 SUBCOMMANDS:\n\
+                   korus enterprise keygen [--seed SEED]\n\
+                   korus enterprise license-mint --tenant NAME --tier <community|pro|enterprise|sovereign> --sk SK_B64 [--ttl-days N]\n\
+                   korus enterprise license-verify --token TOKEN --pk PK_B64 [--agents N] [--nodes N]\n\
+                   korus enterprise index <dir> [--out FILE.korann] [--buckets N] [--chunk N] [--query Q] [--top K]\n\
+                   korus enterprise prophecy <path> [--sk SK_B64] [--strict-max SCORE] | --verify-cert CERT --pk PK_B64\n\
+                   korus enterprise shadow-run --workspace DIR --stage REL (--content STR | --from FILE) [--commit]"
+            );
+            0
+        }
+    }
+}

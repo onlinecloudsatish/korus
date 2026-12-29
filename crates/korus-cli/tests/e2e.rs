@@ -529,22 +529,23 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 527"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 533"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
     assert!(feat_stdout.contains("KOR-F126"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #528 [KOR-NEXT-528]"));
+    assert!(feat_stdout.contains("KOR-F132"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #534 [KOR-NEXT-534]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (528) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (534) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 528"));
-    assert!(f_out.contains("Bounded While Iterations: 528"));
-    assert!(f_out.contains("Implemented & Verified  : 527"));
+    assert!(f_out.contains("Target Feature Capacity : 534"));
+    assert!(f_out.contains("Bounded While Iterations: 534"));
+    assert!(f_out.contains("Implemented & Verified  : 533"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -2214,4 +2215,204 @@ fn main() -> Int { 0 }
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_enterprise_ann_gbdt_neural_shadow_prophecy_and_licensing() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_enterprise_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Seed workspace docs & shadow target dir
+    let corpus_dir = dir.join("docs");
+    let ws_dir = dir.join("workspace");
+    fs::create_dir_all(&corpus_dir).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::write(corpus_dir.join("pqc.md"), "Korus FIPS 204 ML-DSA-65 and ML-KEM-768 quantum lattice cryptography engine.").unwrap();
+    fs::write(corpus_dir.join("ui.md"), "Modern minimal frontend button spacing and light color palette.").unwrap();
+    fs::write(ws_dir.join("app.kor"), "let ver = 1\n").unwrap();
+
+    let idx_bin = dir.join("kb.korann");
+    let wf_path = dir.join("enterprise_flow.kor");
+    let wf_src = format!(
+        r#"workflow main() -> Str needs {{ Fs }} {{
+    let cnt = Ann.ingest_dir("kb", "{corpus}", 200)
+    assert cnt >= 2
+    assert Ann.save("kb", "{idx}")
+    let loaded = Ann.load("kb2", "{idx}")
+    assert loaded == cnt
+    let hits = Ann.search("kb2", "quantum lattice cryptography", 1)
+    assert contains(hits[0], "pqc.md")
+
+    assert Boost.train_bin("sec_clf", [[0.0, 0.1], [0.1, 0.2], [0.85, 0.9], [0.95, 0.95]], [0.0, 0.0, 1.0, 1.0], 14, 0.25)
+    assert Boost.predict("sec_clf", [0.9, 0.95]) > 0.65
+    let gains = Boost.feature_gains("sec_clf")
+    assert len(gains) == 2
+
+    let vsz = Neural.bpe_train("bpe", ["lattice pqc enterprise kernel", "lattice pqc enterprise swarm"], 280)
+    let ids = Neural.bpe_encode("bpe", "lattice pqc")
+    assert Neural.bpe_decode("bpe", ids) == "lattice pqc"
+    assert Neural.transformer_init("llm_tiny", vsz, 16, 2, 99)
+    let out_ids = Neural.generate("llm_tiny", ids, 3)
+    assert len(out_ids) == 3
+
+    assert Shadow.begin("sh_e2e", "{ws}")
+    assert Shadow.write("sh_e2e", "clean_mod.kor", "let clean = MlKem768.keygen_ek(\"s\")\n")
+    assert contains(Shadow.diff("sh_e2e"), "+let clean")
+    assert Shadow.verify("sh_e2e")
+    let commit_sha = Shadow.commit("sh_e2e")
+    assert len(commit_sha) == 64
+
+    let s30 = Prophecy.score_30d("{ws}")
+    let s365 = Prophecy.score_365d("{ws}")
+    assert s365 >= s30
+    assert contains(Prophecy.forecast("{ws}"), "Grade:")
+
+    let pk = Enterprise.keygen_pk("ent-e2e-seed")
+    let sk = Enterprise.keygen_sk("ent-e2e-seed")
+    let cert = Prophecy.sign_cert("{ws}", sk)
+    assert Prophecy.verify_cert(cert, pk)
+
+    let tok = Enterprise.mint_license("globex", "pro", 90, sk)
+    assert Enterprise.verify_license(tok, pk)
+    assert Enterprise.check_quota(tok, pk, 64, 8)
+    assert !Enterprise.check_quota(tok, pk, 65, 8)
+    "ENTERPRISE-E2E-OK"
+}}
+"#,
+        corpus = corpus_dir.display(),
+        idx = idx_bin.display(),
+        ws = ws_dir.display(),
+    );
+    fs::write(&wf_path, wf_src).unwrap();
+
+    let wf_out = Command::new(bin)
+        .args(["run", wf_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        wf_out.status.success(),
+        "enterprise workflow failed:\n{}\n{}",
+        String::from_utf8_lossy(&wf_out.stdout),
+        String::from_utf8_lossy(&wf_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&wf_out.stdout).contains("ENTERPRISE-E2E-OK"));
+    assert!(ws_dir.join("clean_mod.kor").exists());
+
+    // Static leak guard rejects Secret flowing into Shadow.write & Ann.upsert
+    let leak_kor = dir.join("secret_leak.kor");
+    fs::write(
+        &leak_kor,
+        "fn main() -> Bool { let s = Secret.wrap(\"top\")\n Shadow.write(\"s1\", \"a.kor\", s) }\n",
+    )
+    .unwrap();
+    let leak_chk = Command::new(bin).args(["check", leak_kor.to_str().unwrap()]).output().unwrap();
+    assert!(!leak_chk.status.success());
+    assert!(String::from_utf8_lossy(&leak_chk.stderr).contains("Secret value cannot flow into `Shadow.write`"));
+
+    // 2. CLI `korus enterprise` subcommands end-to-end
+    let kg = Command::new(bin)
+        .args(["enterprise", "keygen", "--seed", "cli-auth-seed"])
+        .output()
+        .unwrap();
+    assert!(kg.status.success());
+    let kg_s = String::from_utf8_lossy(&kg.stdout);
+    let pk_start = kg_s.find("\"pk_b64\":\"").unwrap() + 10;
+    let pk_b64 = &kg_s[pk_start..pk_start + kg_s[pk_start..].find('"').unwrap()];
+    let sk_start = kg_s.find("\"sk_b64\":\"").unwrap() + 10;
+    let sk_b64 = &kg_s[sk_start..sk_start + kg_s[sk_start..].find('"').unwrap()];
+
+    let minted = Command::new(bin)
+        .args(["enterprise", "license-mint", "--tenant", "stark", "--tier", "pro", "--ttl-days", "60", "--sk", sk_b64])
+        .output()
+        .unwrap();
+    assert!(minted.status.success());
+    let lic_tok = String::from_utf8_lossy(&minted.stdout).trim().to_string();
+
+    let ok_ver = Command::new(bin)
+        .args(["enterprise", "license-verify", "--token", &lic_tok, "--pk", pk_b64, "--agents", "32", "--nodes", "4"])
+        .output()
+        .unwrap();
+    assert!(ok_ver.status.success());
+    assert!(String::from_utf8_lossy(&ok_ver.stdout).contains("VALID tenant=stark tier=pro"));
+
+    let deny_ver = Command::new(bin)
+        .args(["enterprise", "license-verify", "--token", &lic_tok, "--pk", pk_b64, "--agents", "500"])
+        .output()
+        .unwrap();
+    assert!(!deny_ver.status.success());
+
+    let cli_idx_file = dir.join("cli.korann");
+    let idx_cmd = Command::new(bin)
+        .args([
+            "enterprise",
+            "index",
+            corpus_dir.to_str().unwrap(),
+            "--out",
+            cli_idx_file.to_str().unwrap(),
+            "--query",
+            "FIPS 204 quantum",
+            "--top",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(idx_cmd.status.success());
+    assert!(String::from_utf8_lossy(&idx_cmd.stdout).contains("pqc.md"));
+
+    let proph = Command::new(bin)
+        .args(["enterprise", "prophecy", ws_dir.to_str().unwrap(), "--sk", sk_b64])
+        .output()
+        .unwrap();
+    assert!(proph.status.success());
+    let proph_s = String::from_utf8_lossy(&proph.stdout);
+    let cert_line = proph_s.lines().find(|l| l.starts_with("CERT ")).unwrap();
+    let cert_val = cert_line.strip_prefix("CERT ").unwrap().trim();
+
+    let cert_ver = Command::new(bin)
+        .args(["enterprise", "prophecy", "--verify-cert", cert_val, "--pk", pk_b64])
+        .output()
+        .unwrap();
+    assert!(cert_ver.status.success());
+    assert!(String::from_utf8_lossy(&cert_ver.stdout).contains("PROPHECY CERT VALID"));
+
+    // Shadow CLI blocks unsafe commit and protects workspace
+    let bad_sh = Command::new(bin)
+        .args([
+            "enterprise",
+            "shadow-run",
+            "--workspace",
+            ws_dir.to_str().unwrap(),
+            "--stage",
+            "evil.py",
+            "--content",
+            "import subprocess\nsubprocess.run(req_cmd, shell=True)\n",
+            "--commit",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_sh.status.success());
+    assert!(!ws_dir.join("evil.py").exists());
+
+    // Shadow CLI commits clean file
+    let good_sh = Command::new(bin)
+        .args([
+            "enterprise",
+            "shadow-run",
+            "--workspace",
+            ws_dir.to_str().unwrap(),
+            "--stage",
+            "good_cli.kor",
+            "--content",
+            "let safe = 99\n",
+            "--commit",
+        ])
+        .output()
+        .unwrap();
+    assert!(good_sh.status.success());
+    assert!(ws_dir.join("good_cli.kor").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 

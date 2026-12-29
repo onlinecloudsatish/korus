@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=527")
+    assert contains(audit, "implemented=533")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=527")
+    assert contains(audit, "implemented=533")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -316,8 +316,8 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let kcp_msg = Kcp.seal_call(kcp_pk, "kcp-ent", "secure-args")
     assert Kcp.open_call("kcp-srv-seed", kcp_msg) == "secure-args"
 
-    assert Matrix.n_plus_1_scope() == 528
-    assert contains(Matrix.next_frontier(), "SLOT#528|KOR-NEXT-528|")
+    assert Matrix.n_plus_1_scope() == 534
+    assert contains(Matrix.next_frontier(), "SLOT#534|KOR-NEXT-534|")
     assert Crypto.sha3_256("abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
 
     let ml_ek = MlKem768.keygen_ek("fips203-example-seed")
@@ -342,4 +342,39 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let hi_v = 25
     assert Verify.prove(lo_v + 5 >= 15 && hi_v <= 30)
     assert Verify.prove(Verify.interval_safe(lo_v, hi_v, 0, 100))
+
+    assert Ann.create("ent_kb", 8)
+    assert Ann.upsert("ent_kb", "doc_pqc", "FIPS 204 MlDsa65 post-quantum enterprise signing")
+    assert Ann.upsert("ent_kb", "doc_ui", "CSS grid responsive theme tokens")
+    assert Ann.len("ent_kb") == 2
+    let ann_hits = Ann.search("ent_kb", "FIPS 204 MlDsa65 enterprise", 1)
+    assert contains(ann_hits[0], "doc_pqc")
+
+    assert Boost.train_reg("risk_gbdt", [[0.0, 0.0], [0.2, 0.1], [0.8, 0.9], [1.0, 1.0]], [0.05, 0.15, 0.85, 0.95], 12, 0.25)
+    assert Boost.predict("risk_gbdt", [0.9, 0.95]) > 0.6
+
+    let vocab_n = Neural.bpe_train("ent_tok", ["post quantum lattice kernel", "post quantum lattice agent"], 280)
+    assert vocab_n >= 256
+    let enc_ids = Neural.bpe_encode("ent_tok", "post quantum")
+    assert Neural.bpe_decode("ent_tok", enc_ids) == "post quantum"
+    assert Neural.transformer_init("tiny_t", vocab_n, 16, 2, 7)
+    let gen_ids = Neural.generate("tiny_t", enc_ids, 2)
+    assert len(gen_ids) == 2
+
+    assert Shadow.begin("ex_sh", ".")
+    assert Shadow.write("ex_sh", "preview.kor", "let safe = 1\n")
+    assert contains(Shadow.diff("ex_sh"), "+let safe = 1")
+    assert Shadow.verify("ex_sh")
+    assert Shadow.rollback("ex_sh") == 1
+
+    assert contains(Prophecy.forecast("."), "Grade:")
+    let cert = Prophecy.sign_cert(".", mldsa_sk)
+    assert Prophecy.verify_cert(cert, mldsa_pk)
+
+    let ent_pk = Enterprise.keygen_pk("ent-root")
+    let ent_sk = Enterprise.keygen_sk("ent-root")
+    let lic = Enterprise.mint_license("korus-corp", "enterprise", 30, ent_sk)
+    assert Enterprise.verify_license(lic, ent_pk)
+    assert Enterprise.check_quota(lic, ent_pk, 256, 16)
+    assert !Enterprise.check_quota(lic, ent_pk, 5000, 16)
 }

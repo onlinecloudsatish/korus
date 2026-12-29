@@ -110,9 +110,9 @@ korus languages
 * [`crates/korus-parser`](crates/korus-parser) — Recursive-descent + Pratt parser
 * [`crates/korus-sema`](crates/korus-sema) — Type, effect, protocol FSM, taint, refinement, relational difference graph & symbolic interval (`Verify.prove`) verifier
 * [`crates/korus-bytecode`](crates/korus-bytecode) — Stack-based VM instruction set & compiler
-* [`crates/korus-runtime`](crates/korus-runtime) — Cooperative actor VM, WAL persistence, `Llm.Local`, encrypted bidirectional FIPS 203+204 `Kcp.tcp_call`, `Receipt`, `Verify`, SHA-256 trace ledger & 50+ security modules
-* [`crates/korus-security`](crates/korus-security) — Cross-OS auditor, 80-language registry, 290 CWE rules, intra- & cross-file taint dataflow, multi-branch CFG analyzer, OWASP MCP Top-10 auditor, ACVP/HPKE-verified FIPS 202/203/204 PQC primitives & 527+1 feature matrix
-* [`crates/korus-cli`](crates/korus-cli) — `korus` CLI, expanded C99 (structs, lists, str concat, `Guard`, SHA-256, `Verify`) + standalone binary compiler (`compile`), JSON-RPC 2.0 LSP (`lsp`), PQ package manager (`pkg`), FIPS 203+204 stdio/TCP WAL KCP server (`kcp-serve`), `mcp-audit`, `sandbox`, and `pq-audit`
+* [`crates/korus-runtime`](crates/korus-runtime) — Cooperative actor VM, WAL persistence, `Llm.Local`, encrypted bidirectional FIPS 203+204 `Kcp.tcp_call`, `Ann`, `Boost`, `Neural`, `Shadow`, `Prophecy`, `Enterprise`, `Receipt`, `Verify`, SHA-256 trace ledger & 55+ security modules
+* [`crates/korus-security`](crates/korus-security) — Cross-OS auditor, 80-language registry, 290 CWE rules, intra- & cross-file taint dataflow, multi-branch CFG analyzer, OWASP MCP Top-10 auditor, ACVP/HPKE-verified FIPS 202/203/204 PQC primitives, IVF-ANN vector RAG, GBDT, BPE/Transformer, Shadow-FS, Pre-Cognitive Prophecy & 533+1 feature matrix
+* [`crates/korus-cli`](crates/korus-cli) — `korus` CLI, expanded C99 + standalone binary compiler (`compile`), `enterprise` suite (`keygen`, `license-mint`, `license-verify`, `index`, `prophecy`, `shadow-run`), JSON-RPC 2.0 LSP (`lsp`), PQ package manager (`pkg`), FIPS 203+204 stdio/TCP WAL KCP server (`kcp-serve`), `mcp-audit`, `sandbox`, and `pq-audit`
 
 See [`docs/SPEC.md`](docs/SPEC.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ROADMAP.md`](docs/ROADMAP.md), and [`CHANGELOG.md`](CHANGELOG.md) for details.
 

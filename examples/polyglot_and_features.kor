@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=510")
+    assert contains(audit, "implemented=511")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=510")
+    assert contains(audit, "implemented=511")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -305,4 +305,13 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert Metrics.success_rate_pct() == 100
     assert Metrics.avg_latency_ms() == 42
     assert contains(Metrics.export_otel("korus-suite"), "resourceSpans")
+
+    let kcap = Kcp.mint_cap("kcp-example-issuer", 0, "scan_dir", "./examples/", 2)
+    assert contains(Kcp.exec_cap(kcap, "call-1", "scan_dir", "./examples/hello_agent.kor"), "KCP_OK:")
+    assert Kcp.check_intent("scan examples security", "scan_dir", "examples", 20)
+    assert Kcp.sanitize_response("clean scan summary") == "clean scan summary"
+    assert Kcp.quorum_verify(["ok", "bad", "ok"], 2) == "QUORUM_OK:ok"
+    let kcp_pk = PqKem.keygen("kcp-srv-seed")
+    let kcp_msg = Kcp.seal_call(kcp_pk, "kcp-ent", "secure-args")
+    assert Kcp.open_call("kcp-srv-seed", kcp_msg) == "secure-args"
 }

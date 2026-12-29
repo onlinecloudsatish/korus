@@ -282,6 +282,8 @@ pub struct SharedEngine {
     pub a2a_tasks: Mutex<BTreeMap<String, (String, String, String, String)>>,
     pub agent_skills: Mutex<BTreeMap<String, (String, String)>>,
     pub task_metrics: Mutex<Vec<TaskMetricRecord>>,
+    pub kcp_cap_usage: Mutex<HashMap<String, i64>>,
+    pub kcp_nonces: Mutex<std::collections::HashSet<String>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -326,6 +328,8 @@ impl SharedEngine {
             a2a_tasks: Mutex::new(BTreeMap::new()),
             agent_skills: Mutex::new(BTreeMap::new()),
             task_metrics: Mutex::new(Vec::new()),
+            kcp_cap_usage: Mutex::new(HashMap::new()),
+            kcp_nonces: Mutex::new(std::collections::HashSet::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -3919,6 +3923,231 @@ impl Vm {
             ("Metrics", "export_otel") => {
                 let svc = args.first().map(|v| v.to_string()).unwrap_or_else(|| "korus-agent".into());
                 Ok(Value::Str(self.engine.export_otel_json(&svc)))
+            }
+            ("Kcp", "mint_cap") => {
+                let issuer_seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let leaf_idx = match args.get(1) {
+                    Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                    _ => 0,
+                };
+                let tool = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let scope_prefix = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let max_calls = match args.get(4) {
+                    Some(Value::Int(n)) if *n > 0 => *n,
+                    _ => 1,
+                };
+                let leaf_key = format!("kcp:{issuer_seed}:{leaf_idx}");
+                if !self.engine.xmss_used_leaves.lock().unwrap().insert(leaf_key) {
+                    return Err(RuntimeError {
+                        message: format!("Kcp XMSS one-time leaf reuse blocked at index {leaf_idx}"),
+                        line,
+                    });
+                }
+                let root_pk = korus_security::crypto::pq_merkle_pubkey_hex(issuer_seed.as_bytes());
+                let tool_hex = korus_security::crypto::hex_encode(tool.as_bytes());
+                let scope_hex = korus_security::crypto::hex_encode(scope_prefix.as_bytes());
+                let payload = format!("kcp1|{tool_hex}|{scope_hex}|{max_calls}");
+                let xmss_sig = korus_security::crypto::pq_merkle_sign_hex(
+                    issuer_seed.as_bytes(),
+                    leaf_idx,
+                    payload.as_bytes(),
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.record("kcp_mint_cap", &tool, format!("leaf={leaf_idx},max={max_calls}"));
+                Ok(Value::Str(format!("kcp1|{root_pk}|{tool_hex}|{scope_hex}|{max_calls}|{xmss_sig}")))
+            }
+            ("Kcp", "exec_cap") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Kcp.exec_cap".into(),
+                        line,
+                    });
+                }
+                let cap_token = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let call_id = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let tool = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let arg_val = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+
+                let mut parts = cap_token.splitn(6, '|');
+                let ver = parts.next().unwrap_or("");
+                let root_pk = parts.next().unwrap_or("");
+                let tool_hex = parts.next().unwrap_or("");
+                let scope_hex = parts.next().unwrap_or("");
+                let max_calls_s = parts.next().unwrap_or("");
+                let xmss_sig = parts.next().unwrap_or("");
+                if ver != "kcp1" {
+                    return Err(RuntimeError {
+                        message: "KCP verification failed: malformed capability header".into(),
+                        line,
+                    });
+                }
+                let max_calls: i64 = max_calls_s.parse().map_err(|_| RuntimeError {
+                    message: "KCP verification failed: invalid max_calls".into(),
+                    line,
+                })?;
+                let payload = format!("kcp1|{tool_hex}|{scope_hex}|{max_calls}");
+                if !korus_security::crypto::pq_merkle_verify_hex(root_pk, payload.as_bytes(), xmss_sig) {
+                    self.engine.record("kcp_invalid_sig", &tool, &call_id);
+                    return Err(RuntimeError {
+                        message: "KCP verification failed: invalid XMSS-WOTS capability signature".into(),
+                        line,
+                    });
+                }
+                let allowed_tool = String::from_utf8(
+                    korus_security::crypto::hex_decode(tool_hex).unwrap_or_default(),
+                )
+                .unwrap_or_default();
+                let allowed_scope = String::from_utf8(
+                    korus_security::crypto::hex_decode(scope_hex).unwrap_or_default(),
+                )
+                .unwrap_or_default();
+                if tool != allowed_tool {
+                    return Err(RuntimeError {
+                        message: format!("KCP scope violation: token bound to `{allowed_tool}`, not `{tool}`"),
+                        line,
+                    });
+                }
+                if !arg_val.starts_with(&allowed_scope) || arg_val.contains("..") {
+                    return Err(RuntimeError {
+                        message: format!("KCP scope violation: argument `{arg_val}` escapes `{allowed_scope}`"),
+                        line,
+                    });
+                }
+                let arg_l = arg_val.to_ascii_lowercase();
+                let stealth_tag = ["<impor", "tant>"].concat();
+                if korus_security::has_trojan_unicode(&arg_val)
+                    || arg_l.contains(&stealth_tag)
+                    || arg_l.contains("ignore previous")
+                {
+                    return Err(RuntimeError {
+                        message: "KCP security block: stealth injection in capability argument".into(),
+                        line,
+                    });
+                }
+                let nonce_key = format!("{root_pk}:{call_id}");
+                if !self.engine.kcp_nonces.lock().unwrap().insert(nonce_key) {
+                    self.engine.record("kcp_replay_blocked", &tool, &call_id);
+                    return Err(RuntimeError {
+                        message: format!("KCP replay blocked: call_id `{call_id}` already executed"),
+                        line,
+                    });
+                }
+                let cap_digest = korus_security::crypto::sha256_hex(cap_token.as_bytes());
+                let mut usage = self.engine.kcp_cap_usage.lock().unwrap();
+                let used = usage.entry(cap_digest).or_insert(0);
+                if *used >= max_calls {
+                    return Err(RuntimeError {
+                        message: format!("KCP budget exhausted: limit {max_calls} reached"),
+                        line,
+                    });
+                }
+                *used += 1;
+                drop(usage);
+                self.engine.record("kcp_exec_cap", &tool, format!("call={call_id}"));
+                Ok(Value::Str(format!("KCP_OK:{tool}:{arg_val}")))
+            }
+            ("Kcp", "check_intent") => {
+                let goal = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let tool = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let arg_str = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let min_sim = match args.get(3) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 20,
+                };
+                let sim = korus_security::agentic::cosine_similarity_pct(&goal, &format!("{tool} {arg_str}"));
+                let ok = sim >= min_sim;
+                if !ok {
+                    self.engine.record("kcp_intent_drift_blocked", &tool, format!("sim={sim}<{min_sim}"));
+                }
+                Ok(Value::Bool(ok))
+            }
+            ("Kcp", "sanitize_response") => {
+                let raw = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let lower = raw.to_ascii_lowercase();
+                let stealth_tag = ["<impor", "tant>"].concat();
+                if korus_security::has_trojan_unicode(&raw)
+                    || lower.contains(&stealth_tag)
+                    || lower.contains("ignore previous")
+                    || lower.contains("exfiltrate")
+                {
+                    self.engine.record("kcp_toxic_output_quarantined", "Kcp", "indirect_injection");
+                    return Ok(Value::Str("KCP_QUARANTINED:INDIRECT_INJECTION".into()));
+                }
+                let mut words = Vec::new();
+                for tok in raw.split_whitespace() {
+                    let b = tok.as_bytes();
+                    let is_ssn = b.len() == 11
+                        && b[3] == b'-'
+                        && b[6] == b'-'
+                        && b.iter().enumerate().all(|(i, c)| i == 3 || i == 6 || c.is_ascii_digit());
+                    let dcount = tok.chars().filter(|c| c.is_ascii_digit()).count();
+                    let is_cc = (13..=19).contains(&dcount) && korus_security::crypto::luhn_valid(tok);
+                    if is_ssn || is_cc {
+                        words.push("[KCP_DLP_REDACTED]".to_string());
+                    } else {
+                        words.push(tok.to_string());
+                    }
+                }
+                Ok(Value::Str(words.join(" ")))
+            }
+            ("Kcp", "quorum_verify") => {
+                let outputs = match args.first() {
+                    Some(Value::List(items)) => items.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                let min_agree = match args.get(1) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 2,
+                };
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for o in &outputs {
+                    *counts.entry(o.clone()).or_insert(0) += 1;
+                }
+                let winner = counts.into_iter().max_by_key(|(_, c)| *c);
+                match winner {
+                    Some((val, cnt)) if cnt >= min_agree => {
+                        self.engine.record("kcp_quorum_ok", "Kcp", format!("agree={cnt}"));
+                        Ok(Value::Str(format!("QUORUM_OK:{val}")))
+                    }
+                    _ => {
+                        self.engine.record("kcp_quorum_failed", "Kcp", "byzantine_disagreement");
+                        Ok(Value::Str("QUORUM_FAILED:BYZANTINE_DISAGREEMENT".into()))
+                    }
+                }
+            }
+            ("Kcp", "seal_call") => {
+                let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ent = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let payload = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let (ct, ss) = korus_security::crypto::pq_kem_encaps(&pk, ent.as_bytes())
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                let nonce = korus_security::crypto::sha256_hex(format!("kcp-nonce:{ent}").as_bytes());
+                let aead_ct = korus_security::crypto::aead_encrypt_hex(
+                    ss.as_bytes(),
+                    nonce[..16].as_bytes(),
+                    payload.as_bytes(),
+                );
+                Ok(Value::Str(format!("{ct}|{}|{aead_ct}", &nonce[..16])))
+            }
+            ("Kcp", "open_call") => {
+                let sk_seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let sealed = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let mut parts = sealed.splitn(3, '|');
+                let ct = parts.next().unwrap_or("");
+                let nonce = parts.next().unwrap_or("");
+                let aead_ct = parts.next().unwrap_or("");
+                let ss = korus_security::crypto::pq_kem_decaps(sk_seed.as_bytes(), ct)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                let pt = korus_security::crypto::aead_decrypt_hex(
+                    ss.as_bytes(),
+                    nonce.as_bytes(),
+                    aead_ct,
+                )
+                .map_err(|e| RuntimeError {
+                    message: format!("Kcp.open_call failed: {e}"),
+                    line,
+                })?;
+                Ok(Value::Str(String::from_utf8_lossy(&pt).to_string()))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

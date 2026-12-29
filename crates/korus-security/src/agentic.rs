@@ -14,7 +14,7 @@ fn fnv1a_u64(bytes: &[u8]) -> u64 {
 
 pub fn tokenize_terms(text: &str) -> Vec<String> {
     text.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| w.len() >= 2)
         .map(|s| s.to_string())
         .collect()

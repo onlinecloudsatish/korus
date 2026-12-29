@@ -82,7 +82,7 @@ korus languages
    * **Architectures & Search:** Tree of Thoughts (`ToT` branch/prune/best_path), Plan-and-Execute (`Dag`), ReAct, Reflexion, Supervisor, Hierarchical, Swarm/Handoffs, and Group Chat (`Blackboard`).
    * **4-Tier Memory & Pure-Rust Vector Store:** Short-Term, Episodic, Semantic, and Procedural memory (`AgentMemory`) + embedded 64-dim trigram/BM25 `Vector` search & reranking.
    * **Human-in-the-Loop (`HumanGate`):** Explicit approval gates plus persisted `interrupt` / `resume` state checkpoints.
-   * **Native Protocols & Skills:** Security-pinned JSON-RPC 2.0 `Mcp` envelopes, `A2A` AgentCard & task handoffs, and on-demand lazy `Skill` loading.
+   * **Native Protocols & Skills (Beyond MCP):** Security-pinned JSON-RPC 2.0 `Mcp` envelopes, **Next-Gen `Kcp` (Korus Capability Protocol)** with XMSS-signed scoped capability tokens, replay/budget limits, confused-deputy intent checks, toxic tool-output quarantine, Byzantine quorum & Ring-LWE PQ sessions, `A2A` AgentCard/tasks, and lazy `Skill` loading.
    * **Agentic RAG & LLMOps:** `Rag` query routing + Corrective RAG fallback, `Eval` faithfulness/rubric scoring, `Metrics` KPIs (task success rate, latency/tokens, escalation rate, tool accuracy), `korus eval`, and OpenTelemetry `--otel` span export.
 3. **Compile-Time Zero-Leak Information Flow (`Secret<T>`, `Tainted<T>`)**
    Prevents secrets from reaching logs, LLM prompts, vectors, or MCP/A2A envelopes and blocks unsanitized tainted data from SQL, OS command, path, and URL sinks.

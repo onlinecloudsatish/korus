@@ -130,6 +130,7 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F108", "Protocols", "Native JSON-RPC MCP Envelope (`Mcp`), Agent2Agent (`A2A`) & Lazy Skills (`Skill`)"),
     ("KOR-F109", "Rag", "Agentic Query Routing & Corrective RAG Relevance Grading (`Rag`)"),
     ("KOR-F110", "LLMOps", "Evaluation Suite (`Eval`), Key Success KPIs (`Metrics`), `korus eval` & OTLP `--otel` Export"),
+    ("KOR-F111", "Protocols", "Korus Capability Protocol: XMSS-Signed Caps, Intent Guard, Toxic Output Quarantine & PQ Envelopes (`Kcp`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -240,7 +241,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 510);
+        assert_eq!(report.implemented_count, 511);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

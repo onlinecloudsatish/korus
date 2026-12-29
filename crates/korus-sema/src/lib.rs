@@ -794,6 +794,7 @@ impl Checker {
                         | "Rag"
                         | "Eval"
                         | "Metrics"
+                        | "Kcp"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1356,6 +1357,21 @@ impl Checker {
             | ("Metrics", "escalation_rate_pct")
             | ("Metrics", "tool_accuracy_pct") => Type::Int,
             ("Metrics", "report") | ("Metrics", "export_otel") => Type::Str,
+            ("Kcp", "mint_cap")
+            | ("Kcp", "sanitize_response")
+            | ("Kcp", "quorum_verify")
+            | ("Kcp", "seal_call")
+            | ("Kcp", "open_call") => Type::Str,
+            ("Kcp", "exec_cap") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Kcp.exec_cap`",
+                    );
+                }
+                Type::Str
+            }
+            ("Kcp", "check_intent") => Type::Bool,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

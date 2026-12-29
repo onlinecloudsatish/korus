@@ -782,6 +782,8 @@ impl Checker {
                         | "Drift"
                         | "Watermark"
                         | "Sandbox"
+                        | "PqMerkle"
+                        | "PqKem"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1285,6 +1287,13 @@ impl Checker {
             ("Watermark", "embed") => Type::Str,
             ("Watermark", "verify") => Type::Bool,
             ("Sandbox", "classify") => Type::Str,
+            ("PqMerkle", "keygen") | ("PqMerkle", "sign") => Type::Str,
+            ("PqMerkle", "verify") => Type::Bool,
+            ("PqKem", "keygen")
+            | ("PqKem", "encapsulate")
+            | ("PqKem", "ciphertext")
+            | ("PqKem", "shared_secret")
+            | ("PqKem", "decapsulate") => Type::Str,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

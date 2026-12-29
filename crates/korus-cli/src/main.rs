@@ -40,6 +40,7 @@ fn main() {
         "lsp" => tools::cmd_lsp(),
         "pkg" => tools::cmd_pkg(&args[2..]),
         "sandbox" => tools::cmd_sandbox(&args[2..]),
+        "pq-audit" => tools::cmd_pq_audit(&args[2..]),
         "help" | "--help" | "-h" => {
             print_help();
             0
@@ -68,10 +69,11 @@ fn print_help() {
            korus fuzz <file_or_dir> [--runs N]    Run property-based fuzz tests with shrinking\n\
            korus audit <path> [--os linux,macos,windows|all] [--format human|json|sarif|md] [--proof OUT] [--strict]\n\
                                                   Scan project for cross-OS loopholes & generate proofs\n\
+           korus pq-audit <path> [--strict]       Audit 80-language codebase for Post-Quantum readiness\n\
            korus simulate <file.kor> --os <linux|macos|windows> [--fn NAME]\n\
                                                   Run workflow inside simulated OS filesystem\n\
            korus sandbox <file.kor> [--out FILE]  Generate Linux seccomp, macOS Seatbelt & Windows ACL profiles\n\
-           korus pkg <init|lock|verify> [dir]     Manage SHA-256 + PqSig WOTS signed package lockfiles\n\
+           korus pkg <init|lock|verify> [dir]     Manage SHA-256 + XMSS-WOTS PQC signed package lockfiles\n\
            korus lsp                              Start JSON-RPC 2.0 Language Server on stdio\n\
            korus trace-view <trace.json>          Verify SHA-256 trace chain & render sequence diagram\n\
            korus disasm <file.kor>                Print compiled VM bytecode\n\

@@ -120,6 +120,9 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F098", "Security", "HMAC-Authenticated Output Provenance Watermarking (`Watermark.embed` / `verify`)"),
     ("KOR-F099", "Tooling", "Pure-Rust RFC 4648 Hexadecimal Codec (`Hex.encode` / `decode`)"),
     ("KOR-F100", "Orchestration", "Byzantine Fault Tolerance Quorum Formula (`Quorum.bft_threshold`) & Path Classifier (`Sandbox.classify`)"),
+    ("KOR-F101", "PostQuantum", "Stateful Multi-Time XMSS-WOTS Merkle Signatures (`PqMerkle.keygen` / `sign` / `verify`)"),
+    ("KOR-F102", "PostQuantum", "Pure-Rust Ring-LWE Lattice Key Encapsulation (`PqKem.keygen` / `encapsulate` / `decapsulate`)"),
+    ("KOR-F103", "PostQuantum", "80-Language Post-Quantum Cryptography Readiness Auditor (`korus pq-audit`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -230,7 +233,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 500);
+        assert_eq!(report.implemented_count, 503);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

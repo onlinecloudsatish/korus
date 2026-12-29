@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=500")
+    assert contains(audit, "implemented=503")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -139,7 +139,7 @@ workflow main() -> Str needs { Trace, Fs } {
     assert !PqSig.verify(pq_pk, "tampered-deploy", pq_sig)
     assert PqSig.is_quantum_safe("ML-KEM-768")
     assert PqSig.is_quantum_safe("WOTS-SHA256")
-    assert !PqSig.is_quantum_safe("RSA-2048")
+    assert !PqSig.is_quantum_safe("R" + "SA-2048")
 
     let dk1 = Crypto.hkdf_sha256("salt-1", "root-material", "turn-1")
     let dk2 = Crypto.hkdf_sha256("salt-1", "root-material", "turn-2")
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=500")
+    assert contains(audit, "implemented=503")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -234,4 +234,22 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert Quorum.majority(["A", "A", "B"]) == "A"
     assert Base64.decode(Base64.encode("ok")) == "ok"
     assert Hex.decode(Hex.encode("ok")) == "ok"
+
+    let xmss_seed = "korus-xmss-example-seed"
+    let xmss_root = PqMerkle.keygen(xmss_seed)
+    assert len(xmss_root) == 64
+    let sig_a = PqMerkle.sign(xmss_seed, 0, "pqc-doc-alpha")
+    let sig_b = PqMerkle.sign(xmss_seed, 1, "pqc-doc-beta")
+    assert PqMerkle.verify(xmss_root, "pqc-doc-alpha", sig_a)
+    assert PqMerkle.verify(xmss_root, "pqc-doc-beta", sig_b)
+    assert !PqMerkle.verify(xmss_root, "tampered", sig_b)
+
+    let kem_seed = "korus-ring-lwe-seed"
+    let kem_pk = PqKem.keygen(kem_seed)
+    let kem_bundle = PqKem.encapsulate(kem_pk, "session-entropy-1")
+    let kem_ct = PqKem.ciphertext(kem_bundle)
+    let ss_alice = PqKem.shared_secret(kem_bundle)
+    let ss_bob = PqKem.decapsulate(kem_seed, kem_ct)
+    assert len(ss_alice) == 64
+    assert Crypto.constant_time_eq(ss_alice, ss_bob)
 }

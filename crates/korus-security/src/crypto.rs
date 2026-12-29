@@ -513,6 +513,31 @@ mod tests {
         assert!(luhn_valid("4111111111111111"));
         assert!(!luhn_valid("4111111111111112"));
     }
+
+    #[test]
+    fn xmss_merkle_and_ring_lwe_kem_work_and_reject_tamper() {
+        // 1. XMSS Merkle multi-time signature under 1 compact 64-char root PK
+        let root_pk = pq_merkle_pubkey_hex(b"xmss-master-seed");
+        assert_eq!(root_pk.len(), 64);
+        let sig0 = pq_merkle_sign_hex(b"xmss-master-seed", 0, b"epoch-0-msg").unwrap();
+        let sig5 = pq_merkle_sign_hex(b"xmss-master-seed", 5, b"epoch-5-msg").unwrap();
+        let sig15 = pq_merkle_sign_hex(b"xmss-master-seed", 15, b"epoch-15-msg").unwrap();
+        assert!(pq_merkle_verify_hex(&root_pk, b"epoch-0-msg", &sig0));
+        assert!(pq_merkle_verify_hex(&root_pk, b"epoch-5-msg", &sig5));
+        assert!(pq_merkle_verify_hex(&root_pk, b"epoch-15-msg", &sig15));
+        assert!(!pq_merkle_verify_hex(&root_pk, b"forged-msg", &sig5));
+        assert!(pq_merkle_sign_hex(b"xmss-master-seed", 16, b"oom").is_err());
+
+        // 2. Ring-LWE Lattice KEM key exchange over Z_3329[x]/(x^256+1)
+        let alice_pk = pq_kem_keygen(b"alice-lattice-sk");
+        let (ct, sender_secret) = pq_kem_encaps(&alice_pk, b"ephemeral-ent-1").unwrap();
+        let receiver_secret = pq_kem_decaps(b"alice-lattice-sk", &ct).unwrap();
+        assert_eq!(sender_secret, receiver_secret);
+        assert_eq!(sender_secret.len(), 64);
+
+        let wrong_secret = pq_kem_decaps(b"eve-wrong-sk", &ct).unwrap();
+        assert_ne!(sender_secret, wrong_secret);
+    }
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -619,4 +644,321 @@ pub fn luhn_valid(digits: &str) -> bool {
         }
     }
     sum % 10 == 0
+}
+
+// ============================================================================
+// Post-Quantum XMSS Stateful Merkle Tree Signatures (16 OTS leaves -> 1 root PK)
+// ============================================================================
+
+pub const PQ_MERKLE_LEAVES: usize = 16;
+
+fn xmss_leaf_seed(seed: &[u8], idx: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seed.len() + 12);
+    out.extend_from_slice(b"xmss:");
+    out.extend_from_slice(seed);
+    out.push(b':');
+    out.push(idx as u8);
+    out
+}
+
+fn xmss_leaf_hash(idx: usize, pk_hex: &str) -> [u8; 32] {
+    sha256_bytes(format!("xmss-leaf:{idx}:{pk_hex}").as_bytes())
+}
+
+fn xmss_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(10 + 64);
+    buf.extend_from_slice(b"xmss-node:");
+    buf.extend_from_slice(left);
+    buf.extend_from_slice(right);
+    sha256_bytes(&buf)
+}
+
+fn build_xmss_layers(seed: &[u8]) -> Vec<Vec<[u8; 32]>> {
+    let mut layer0 = Vec::with_capacity(PQ_MERKLE_LEAVES);
+    for i in 0..PQ_MERKLE_LEAVES {
+        let lseed = xmss_leaf_seed(seed, i);
+        let pk_hex = pq_pubkey_hex(&lseed);
+        layer0.push(xmss_leaf_hash(i, &pk_hex));
+    }
+    let mut layers = vec![layer0];
+    while layers.last().unwrap().len() > 1 {
+        let prev = layers.last().unwrap();
+        let mut next = Vec::with_capacity(prev.len() / 2);
+        for pair in prev.chunks_exact(2) {
+            next.push(xmss_node_hash(&pair[0], &pair[1]));
+        }
+        layers.push(next);
+    }
+    layers
+}
+
+/// Returns the single compact 64-hex-char XMSS Merkle root public key for up to 16 signatures.
+pub fn pq_merkle_pubkey_hex(seed: &[u8]) -> String {
+    let layers = build_xmss_layers(seed);
+    hex_encode(&layers.last().unwrap()[0])
+}
+
+/// Signs `msg` using leaf `leaf_idx` (0..16) in the XMSS Merkle tree. Callers MUST never reuse a leaf index.
+pub fn pq_merkle_sign_hex(seed: &[u8], leaf_idx: usize, msg: &[u8]) -> Result<String, String> {
+    if leaf_idx >= PQ_MERKLE_LEAVES {
+        return Err(format!("XMSS leaf index {leaf_idx} >= max {PQ_MERKLE_LEAVES}"));
+    }
+    let layers = build_xmss_layers(seed);
+    let lseed = xmss_leaf_seed(seed, leaf_idx);
+    let wots_sig = pq_sign_hex(&lseed, msg);
+
+    let mut path = Vec::with_capacity(layers.len() - 1);
+    let mut cur_idx = leaf_idx;
+    for lvl in 0..(layers.len() - 1) {
+        let sib = cur_idx ^ 1;
+        path.push(hex_encode(&layers[lvl][sib]));
+        cur_idx /= 2;
+    }
+    Ok(format!("{leaf_idx}|{wots_sig}|{}", path.join(",")))
+}
+
+/// Recovers the WOTS public key from `msg` + signature, walks the 4-level SHA-256 Merkle auth path,
+/// and verifies membership under the single 64-char `root_pk_hex`.
+pub fn pq_merkle_verify_hex(root_pk_hex: &str, msg: &[u8], sig_str: &str) -> bool {
+    let mut parts = sig_str.splitn(3, '|');
+    let Some(idx_s) = parts.next() else { return false };
+    let Some(wots_sig_hex) = parts.next() else { return false };
+    let Some(path_s) = parts.next() else { return false };
+    let Ok(leaf_idx) = idx_s.parse::<usize>() else { return false };
+    if leaf_idx >= PQ_MERKLE_LEAVES {
+        return false;
+    }
+    let Some(sig_hashes) = decode_hashes_hex(wots_sig_hex, 67) else {
+        return false;
+    };
+    let sib_hexes: Vec<&str> = path_s.split(',').collect();
+    if sib_hexes.len() != 4 {
+        return false;
+    }
+
+    // Recover leaf WOTS public key directly from signature + message digest nibbles
+    let nibs = wots_nibbles_with_checksum(msg);
+    let mut recovered_pk = Vec::with_capacity(67);
+    for i in 0..67 {
+        recovered_pk.push(wots_chain(&sig_hashes[i], 15 - nibs[i]));
+    }
+    let recovered_pk_hex = encode_hashes_hex(&recovered_pk);
+    let mut cur = xmss_leaf_hash(leaf_idx, &recovered_pk_hex);
+
+    let mut cur_idx = leaf_idx;
+    for sib_hex in sib_hexes {
+        let Ok(sib_bytes) = hex_decode(sib_hex) else { return false };
+        if sib_bytes.len() != 32 {
+            return false;
+        }
+        let mut sib = [0u8; 32];
+        sib.copy_from_slice(&sib_bytes);
+        cur = if cur_idx % 2 == 0 {
+            xmss_node_hash(&cur, &sib)
+        } else {
+            xmss_node_hash(&sib, &cur)
+        };
+        cur_idx /= 2;
+    }
+
+    let computed_root = hex_encode(&cur);
+    constant_time_eq(computed_root.as_bytes(), root_pk_hex.as_bytes())
+}
+
+// ============================================================================
+// Post-Quantum Ring-LWE Lattice KEM (`PqKem`) over Z_3329[x]/(x^256 + 1)
+// ============================================================================
+
+const KEM_N: usize = 256;
+const KEM_Q: i32 = 3329;
+
+fn kem_sample_uniform(seed: &[u8; 32]) -> [i32; KEM_N] {
+    let mut a = [0i32; KEM_N];
+    let mut filled = 0usize;
+    let mut ctr = 0u32;
+    while filled < KEM_N {
+        let mut inp = Vec::with_capacity(36);
+        inp.extend_from_slice(seed);
+        inp.extend_from_slice(&ctr.to_le_bytes());
+        let blk = sha256_bytes(&inp);
+        for chunk in blk.chunks_exact(2) {
+            if filled >= KEM_N {
+                break;
+            }
+            let val = u16::from_le_bytes([chunk[0], chunk[1]]) & 0x0fff;
+            if (val as i32) < KEM_Q {
+                a[filled] = val as i32;
+                filled += 1;
+            }
+        }
+        ctr += 1;
+    }
+    a
+}
+
+fn kem_sample_sparse_ternary(seed: &[u8], tag: &[u8]) -> [i32; KEM_N] {
+    let mut p = [0i32; KEM_N];
+    let mut count = 0usize;
+    let mut ctr = 0u32;
+    while count < 32 {
+        let mut inp = Vec::with_capacity(seed.len() + tag.len() + 5);
+        inp.extend_from_slice(seed);
+        inp.push(b':');
+        inp.extend_from_slice(tag);
+        inp.extend_from_slice(&ctr.to_le_bytes());
+        let h = sha256_bytes(&inp);
+        for i in 0..16 {
+            if count >= 32 {
+                break;
+            }
+            let idx = h[i * 2] as usize;
+            if p[idx] == 0 {
+                p[idx] = if (h[i * 2 + 1] & 1) == 0 { 1 } else { -1 };
+                count += 1;
+            }
+        }
+        ctr += 1;
+    }
+    p
+}
+
+fn kem_sample_tiny_e2(seed: &[u8]) -> [i32; KEM_N] {
+    let mut p = [0i32; KEM_N];
+    for chunk_idx in 0..8usize {
+        let h = sha256_bytes(format!("kem-e2:{}:{}", hex_encode(seed), chunk_idx).as_bytes());
+        for i in 0..32 {
+            let v = h[i] % 3;
+            p[chunk_idx * 32 + i] = match v {
+                0 => 0,
+                1 => 1,
+                _ => -1,
+            };
+        }
+    }
+    p
+}
+
+fn kem_poly_mul(a: &[i32; KEM_N], b: &[i32; KEM_N]) -> [i32; KEM_N] {
+    let mut out = [0i32; KEM_N];
+    for i in 0..KEM_N {
+        if a[i] == 0 {
+            continue;
+        }
+        for j in 0..KEM_N {
+            if b[j] == 0 {
+                continue;
+            }
+            let prod = a[i] * b[j];
+            let k = i + j;
+            if k < KEM_N {
+                out[k] += prod;
+            } else {
+                out[k - KEM_N] -= prod;
+            }
+        }
+    }
+    for coeff in &mut out {
+        *coeff = coeff.rem_euclid(KEM_Q);
+    }
+    out
+}
+
+fn kem_poly_add(a: &[i32; KEM_N], b: &[i32; KEM_N]) -> [i32; KEM_N] {
+    let mut out = [0i32; KEM_N];
+    for i in 0..KEM_N {
+        out[i] = (a[i] + b[i]).rem_euclid(KEM_Q);
+    }
+    out
+}
+
+fn kem_pack_poly(p: &[i32; KEM_N], out: &mut Vec<u8>) {
+    for &c in p {
+        out.extend_from_slice(&(c.rem_euclid(KEM_Q) as u16).to_le_bytes());
+    }
+}
+
+fn kem_unpack_poly(bytes: &[u8]) -> Option<[i32; KEM_N]> {
+    if bytes.len() != KEM_N * 2 {
+        return None;
+    }
+    let mut p = [0i32; KEM_N];
+    for i in 0..KEM_N {
+        let v = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]) as i32;
+        if v >= KEM_Q {
+            return None;
+        }
+        p[i] = v;
+    }
+    Some(p)
+}
+
+/// Generates a Post-Quantum Ring-LWE KEM public key (`seed_a || t`) encoded in Base64URL.
+pub fn pq_kem_keygen(sk_seed: &[u8]) -> String {
+    let seed_a = sha256_bytes(&[b"kem-a:", sk_seed].concat());
+    let a = kem_sample_uniform(&seed_a);
+    let s = kem_sample_sparse_ternary(sk_seed, b"kem-s");
+    let e = kem_sample_sparse_ternary(sk_seed, b"kem-e");
+    let t = kem_poly_add(&kem_poly_mul(&a, &s), &e);
+    let mut buf = Vec::with_capacity(32 + KEM_N * 2);
+    buf.extend_from_slice(&seed_a);
+    kem_pack_poly(&t, &mut buf);
+    base64url_encode(&buf)
+}
+
+/// Encapsulates a fresh 256-bit shared secret to `pk_b64`, returning `(ct_b64, shared_secret_hex)`.
+pub fn pq_kem_encaps(pk_b64: &str, entropy_seed: &[u8]) -> Result<(String, String), String> {
+    let pk_bytes = base64_decode_bytes(pk_b64)?;
+    if pk_bytes.len() != 32 + KEM_N * 2 {
+        return Err("invalid PqKem public key length".into());
+    }
+    let mut seed_a = [0u8; 32];
+    seed_a.copy_from_slice(&pk_bytes[..32]);
+    let t = kem_unpack_poly(&pk_bytes[32..]).ok_or_else(|| "invalid PqKem poly".to_string())?;
+    let a = kem_sample_uniform(&seed_a);
+
+    let m = sha256_bytes(&[b"kem-m:", entropy_seed].concat());
+    let r = kem_sample_sparse_ternary(entropy_seed, b"kem-r");
+    let e1 = kem_sample_sparse_ternary(entropy_seed, b"kem-e1");
+    let e2 = kem_sample_tiny_e2(entropy_seed);
+
+    let u = kem_poly_add(&kem_poly_mul(&a, &r), &e1);
+    let mut m_poly = [0i32; KEM_N];
+    for i in 0..KEM_N {
+        let bit = (m[i / 8] >> (i % 8)) & 1;
+        m_poly[i] = if bit == 1 { 1665 } else { 0 };
+    }
+    let v = kem_poly_add(&kem_poly_add(&kem_poly_mul(&t, &r), &e2), &m_poly);
+
+    let mut ct_bytes = Vec::with_capacity(KEM_N * 4);
+    kem_pack_poly(&u, &mut ct_bytes);
+    kem_pack_poly(&v, &mut ct_bytes);
+
+    let ct_hash = sha256_bytes(&ct_bytes);
+    let shared_secret = hmac_sha256_hex(&m, &ct_hash);
+    Ok((base64url_encode(&ct_bytes), shared_secret))
+}
+
+/// Decapsulates `ct_b64` using `sk_seed`, recovering the identical 256-bit shared secret.
+pub fn pq_kem_decaps(sk_seed: &[u8], ct_b64: &str) -> Result<String, String> {
+    let ct_bytes = base64_decode_bytes(ct_b64)?;
+    if ct_bytes.len() != KEM_N * 4 {
+        return Err("invalid PqKem ciphertext length".into());
+    }
+    let u = kem_unpack_poly(&ct_bytes[..KEM_N * 2]).ok_or_else(|| "invalid ct u".to_string())?;
+    let v = kem_unpack_poly(&ct_bytes[KEM_N * 2..]).ok_or_else(|| "invalid ct v".to_string())?;
+    let s = kem_sample_sparse_ternary(sk_seed, b"kem-s");
+    let us = kem_poly_mul(&u, &s);
+
+    let mut m = [0u8; 32];
+    for i in 0..KEM_N {
+        let d = (v[i] - us[i]).rem_euclid(KEM_Q);
+        let dist_zero = d.min(KEM_Q - d);
+        let dist_half = (d - 1665).abs();
+        if dist_half < dist_zero {
+            m[i / 8] |= 1 << (i % 8);
+        }
+    }
+
+    let ct_hash = sha256_bytes(&ct_bytes);
+    Ok(hmac_sha256_hex(&m, &ct_hash))
 }

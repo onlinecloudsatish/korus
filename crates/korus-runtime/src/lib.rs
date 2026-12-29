@@ -246,6 +246,7 @@ pub struct SharedEngine {
     pub escrow_locks: Mutex<HashMap<String, (i64, String, bool)>>,
     pub stakes: Mutex<HashMap<String, i64>>,
     pub syscall_policies: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    pub xmss_used_leaves: Mutex<std::collections::HashSet<String>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -280,6 +281,7 @@ impl SharedEngine {
             escrow_locks: Mutex::new(HashMap::new()),
             stakes: Mutex::new(HashMap::new()),
             syscall_policies: Mutex::new(HashMap::new()),
+            xmss_used_leaves: Mutex::new(std::collections::HashSet::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -3088,6 +3090,79 @@ impl Vm {
                     .map(|l| format!("{}:{}", l.id, l.ecosystem))
                     .unwrap_or_else(|| "unknown:unclassified".into());
                 Ok(Value::Str(info))
+            }
+            ("PqMerkle", "keygen") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::pq_merkle_pubkey_hex(
+                    seed.as_bytes(),
+                )))
+            }
+            ("PqMerkle", "sign") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let leaf_idx = match args.get(1) {
+                    Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                    _ => {
+                        return Err(RuntimeError {
+                            message: "PqMerkle.sign expects (seed, leaf_idx >= 0, msg)".into(),
+                            line,
+                        });
+                    }
+                };
+                let msg = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let leaf_key = format!("{}:{leaf_idx}", korus_security::crypto::sha256_hex(seed.as_bytes()));
+                if !self.engine.xmss_used_leaves.lock().unwrap().insert(leaf_key) {
+                    return Err(RuntimeError {
+                        message: format!("PqMerkle WOTS one-time leaf reuse blocked at index {leaf_idx}"),
+                        line,
+                    });
+                }
+                let sig = korus_security::crypto::pq_merkle_sign_hex(
+                    seed.as_bytes(),
+                    leaf_idx,
+                    msg.as_bytes(),
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.record("pq_merkle_sign", "PqMerkle", format!("leaf={leaf_idx}"));
+                Ok(Value::Str(sig))
+            }
+            ("PqMerkle", "verify") => {
+                let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let msg = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let sig = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Bool(korus_security::crypto::pq_merkle_verify_hex(
+                    &pk,
+                    msg.as_bytes(),
+                    &sig,
+                )))
+            }
+            ("PqKem", "keygen") => {
+                let sk_seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::pq_kem_keygen(
+                    sk_seed.as_bytes(),
+                )))
+            }
+            ("PqKem", "encapsulate") => {
+                let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ent = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let (ct, ss) = korus_security::crypto::pq_kem_encaps(&pk, ent.as_bytes())
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.record("pq_kem_encaps", "PqKem", &ss[..12]);
+                Ok(Value::Str(format!("{ct}|{ss}")))
+            }
+            ("PqKem", "ciphertext") => {
+                let bundle = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(bundle.split('|').next().unwrap_or("").to_string()))
+            }
+            ("PqKem", "shared_secret") => {
+                let bundle = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(bundle.split('|').nth(1).unwrap_or("").to_string()))
+            }
+            ("PqKem", "decapsulate") => {
+                let sk_seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ct = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ss = korus_security::crypto::pq_kem_decaps(sk_seed.as_bytes(), &ct)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(ss))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

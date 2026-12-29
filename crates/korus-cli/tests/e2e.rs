@@ -529,11 +529,12 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 500"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 503"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
+    assert!(feat_stdout.contains("KOR-F103"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
     // 2. Verify `korus languages` covers 35+ popular languages
@@ -1158,3 +1159,137 @@ fn e2e_full_500_capacity_aot_compile_lsp_pkg_sandbox_dataflow_and_16_inventions(
     let _ = fs::remove_dir_all(&df_dir);
     let _ = fs::remove_file(&proof_path);
 }
+
+#[test]
+fn e2e_post_quantum_xmss_ring_lwe_kem_and_pq_audit() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_pqc_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Korus script testing multi-leaf XMSS PqMerkle + Ring-LWE PqKem + AES/SHA-256 AEAD session
+    let kor_ok = dir.join("pqc_ok.kor");
+    fs::write(
+        &kor_ok,
+        r#"fn main() -> Str {
+    let seed = "xmss-root-seed-01"
+    let root = PqMerkle.keygen(seed)
+    let s0 = PqMerkle.sign(seed, 0, "epoch-0")
+    let s1 = PqMerkle.sign(seed, 1, "epoch-1")
+    assert PqMerkle.verify(root, "epoch-0", s0)
+    assert PqMerkle.verify(root, "epoch-1", s1)
+    assert !PqMerkle.verify(root, "epoch-1", s0)
+
+    let kem_sk = "lwe-bob-seed"
+    let kem_pk = PqKem.keygen(kem_sk)
+    let pair = PqKem.encapsulate(kem_pk, "ephemeral-rand-9")
+    let ct = PqKem.ciphertext(pair)
+    let ss_tx = PqKem.shared_secret(pair)
+    let ss_rx = PqKem.decapsulate(kem_sk, ct)
+    assert contains(pair, ss_tx)
+    assert Crypto.constant_time_eq(ss_tx, ss_rx)
+    assert Crypto.constant_time_eq(ss_rx, PqKem.decapsulate("wrong-bob-seed", ct)) == false
+
+    let box_ct = Aead.encrypt(ss_tx, "nonce1", "pq-payload")
+    assert Aead.decrypt(ss_rx, "nonce1", box_ct) == "pq-payload"
+    "PQC-E2E-OK"
+}
+"#,
+    )
+    .unwrap();
+
+    let run_ok = Command::new(bin)
+        .args(["run", kor_ok.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run_ok.status.success(),
+        "pqc_ok failed:\n{}\n{}",
+        String::from_utf8_lossy(&run_ok.stdout),
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_ok.stdout).contains("PQC-E2E-OK"));
+
+    // 2. Verify PqMerkle runtime enforces strict one-time leaf usage (blocks WOTS leaf reuse)
+    let kor_reuse = dir.join("pqc_reuse.kor");
+    fs::write(
+        &kor_reuse,
+        r#"fn main() -> Str {
+    let seed = "xmss-reuse-guard-seed"
+    let _ = PqMerkle.sign(seed, 3, "first")
+    let _ = PqMerkle.sign(seed, 3, "second-reuse")
+    "UNREACHABLE"
+}
+"#,
+    )
+    .unwrap();
+
+    let run_reuse = Command::new(bin)
+        .args(["run", kor_reuse.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !run_reuse.status.success(),
+        "expected WOTS leaf reuse error, got stdout={}",
+        String::from_utf8_lossy(&run_reuse.stdout)
+    );
+    let reuse_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run_reuse.stdout),
+        String::from_utf8_lossy(&run_reuse.stderr)
+    );
+    assert!(reuse_err.contains("leaf reuse blocked"), "err: {reuse_err}");
+
+    // 3. Test `korus pkg lock` advancing XMSS leaf epoch + `korus pkg verify`
+    let pkg_dir = dir.join("pkg");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(pkg_dir.join("app.kor"), "fn main() -> Str { \"v1\" }\n").unwrap();
+    let lock0 = Command::new(bin)
+        .args(["pkg", "lock", pkg_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(lock0.status.success());
+    assert!(String::from_utf8_lossy(&lock0.stdout).contains("epoch=0, XMSS-WOTS-SHA256"));
+    let lock1 = Command::new(bin)
+        .args(["pkg", "lock", pkg_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(lock1.status.success());
+    assert!(String::from_utf8_lossy(&lock1.stdout).contains("epoch=1, XMSS-WOTS-SHA256"));
+    let ver = Command::new(bin)
+        .args(["pkg", "verify", pkg_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("XMSS-WOTS-SHA256 PQC signature valid"));
+
+    // 4. Test `korus pq-audit` across languages: fails strict on RSA/ECDSA/MD5, passes on PQC
+    let vuln_dir = dir.join("vuln_repo");
+    fs::create_dir_all(&vuln_dir).unwrap();
+    fs::write(
+        vuln_dir.join("legacy.py"),
+        "import hashlib\nkey = rsa.generate_private_key()\ndigest = hashlib.md5(b'x')\nsig = ecdsa.sign(b'm')\n",
+    )
+    .unwrap();
+    let pq_bad = Command::new(bin)
+        .args(["pq-audit", vuln_dir.to_str().unwrap(), "--strict"])
+        .output()
+        .unwrap();
+    assert!(!pq_bad.status.success());
+    let pq_bad_out = String::from_utf8_lossy(&pq_bad.stdout);
+    assert!(pq_bad_out.contains("`rsa`") && pq_bad_out.contains("`md5`") && pq_bad_out.contains("`ecdsa`"));
+
+    let pq_good = Command::new(bin)
+        .args(["pq-audit", kor_ok.to_str().unwrap(), "--strict"])
+        .output()
+        .unwrap();
+    assert!(
+        pq_good.status.success(),
+        "expected PQC kor file to pass strict pq-audit:\n{}",
+        String::from_utf8_lossy(&pq_good.stdout)
+    );
+    assert!(String::from_utf8_lossy(&pq_good.stdout).contains("PQC readiness score  : 100%"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

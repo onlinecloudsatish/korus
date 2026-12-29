@@ -552,12 +552,34 @@ pub fn cmd_pkg(args: &[String]) -> i32 {
             }
             let merkle = korus_security::crypto::merkle_root_hex(&leaves);
             let pkg_seed = format!("korus-pkg:{}", dir.file_name().and_then(|s| s.to_str()).unwrap_or("pkg"));
-            let pq_pub = korus_security::crypto::pq_pubkey_hex(pkg_seed.as_bytes());
-            let pq_sig = korus_security::crypto::pq_sign_hex(pkg_seed.as_bytes(), merkle.as_bytes());
+            let lock_path = dir.join("korus.lock");
+            let mut pq_epoch: usize = 0;
+            if let Ok(prev) = fs::read_to_string(&lock_path) {
+                for line in prev.lines() {
+                    if let Some(v) = line.trim().strip_prefix("pq_epoch = ") {
+                        if let Ok(n) = v.trim().parse::<usize>() {
+                            pq_epoch = (n + 1) % korus_security::crypto::PQ_MERKLE_LEAVES;
+                        }
+                    }
+                }
+            }
+            let pq_pub = korus_security::crypto::pq_merkle_pubkey_hex(pkg_seed.as_bytes());
+            let pq_sig = match korus_security::crypto::pq_merkle_sign_hex(
+                pkg_seed.as_bytes(),
+                pq_epoch,
+                merkle.as_bytes(),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("XMSS signing error: {e}");
+                    return 1;
+                }
+            };
 
             let mut lock_body = format!(
-                "# Korus Post-Quantum Package Lockfile (WOTS-SHA256)\n\
+                "# Korus Post-Quantum Package Lockfile (XMSS-WOTS-SHA256)\n\
                  merkle_root = \"{merkle}\"\n\
+                 pq_epoch = {pq_epoch}\n\
                  pq_pubkey = \"{pq_pub}\"\n\
                  pq_sig = \"{pq_sig}\"\n"
             );
@@ -565,12 +587,17 @@ pub fn cmd_pkg(args: &[String]) -> i32 {
                 lock_body.push_str(rec);
                 lock_body.push('\n');
             }
-            let lock_path = dir.join("korus.lock");
             if let Err(e) = fs::write(&lock_path, lock_body) {
                 eprintln!("failed writing {}: {e}", lock_path.display());
                 return 1;
             }
-            println!("PKG LOCKED {} ({} files, merkle={}..)", lock_path.display(), files.len(), &merkle[..12]);
+            println!(
+                "PKG LOCKED {} ({} files, merkle={}.., epoch={}, XMSS-WOTS-SHA256)",
+                lock_path.display(),
+                files.len(),
+                &merkle[..12],
+                pq_epoch
+            );
             0
         }
         "verify" => {
@@ -622,13 +649,21 @@ pub fn cmd_pkg(args: &[String]) -> i32 {
                 actual_merkle.as_bytes(),
                 expected_merkle.as_bytes(),
             );
-            let pq_ok = korus_security::crypto::pq_verify_hex(
-                &pq_pub,
-                actual_merkle.as_bytes(),
-                &pq_sig,
-            );
+            let pq_ok = if pq_sig.contains('|') {
+                korus_security::crypto::pq_merkle_verify_hex(
+                    &pq_pub,
+                    actual_merkle.as_bytes(),
+                    &pq_sig,
+                )
+            } else {
+                korus_security::crypto::pq_verify_hex(
+                    &pq_pub,
+                    actual_merkle.as_bytes(),
+                    &pq_sig,
+                )
+            };
             if ok && merkle_ok && pq_ok {
-                println!("PKG VERIFIED ({} files, WOTS-SHA256 PQC signature valid)", actual_files.len());
+                println!("PKG VERIFIED ({} files, XMSS-WOTS-SHA256 PQC signature valid)", actual_files.len());
                 0
             } else {
                 eprintln!("PKG VERIFICATION FAILED (tamper detected)");
@@ -731,3 +766,200 @@ pub fn cmd_sandbox(args: &[String]) -> i32 {
     }
     0
 }
+
+// ============================================================================
+// 5. Post-Quantum Cryptography Readiness Auditor (`korus pq-audit <path> [--strict]`)
+// ============================================================================
+
+fn collect_pq_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    if dir.is_file() {
+        if korus_security::languages::detect_language(dir).is_some() {
+            out.push(dir.to_path_buf());
+        }
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(
+                    name,
+                    "target" | ".git" | "node_modules" | ".korus-cache" | "dist" | "build"
+                ) {
+                    collect_pq_sources(&p, out);
+                }
+            } else if korus_security::languages::detect_language(&p).is_some() {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn has_ascii_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tbytes = token.as_bytes();
+    if tbytes.is_empty() || bytes.len() < tbytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(token) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_idx = idx + tbytes.len();
+        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+pub fn cmd_pq_audit(args: &[String]) -> i32 {
+    let mut target = ".";
+    let mut strict = false;
+    for a in args {
+        if a == "--strict" {
+            strict = true;
+        } else if !a.starts_with('-') {
+            target = a.as_str();
+        }
+    }
+
+    let root = Path::new(target);
+    if !root.exists() {
+        eprintln!("pq-audit target `{target}` does not exist");
+        return 1;
+    }
+
+    let mut files = Vec::new();
+    collect_pq_sources(root, &mut files);
+    files.sort();
+
+    let vuln_rules: &[(&str, &str)] = &[
+        ("rsa", "Replace RSA with ML-KEM / PqKem (KEM) and ML-DSA / PqMerkle (sigs)"),
+        ("ecdsa", "Replace ECDSA with ML-DSA or PqMerkle (XMSS-WOTS)"),
+        ("ecdh", "Replace ECDH with PqKem (Ring-LWE) or ML-KEM-768"),
+        ("ed25519", "Replace Ed25519 with ML-DSA or PqMerkle (XMSS-WOTS)"),
+        ("secp256k1", "Replace secp256k1 with PQC signature scheme"),
+        ("x25519", "Pair or replace X25519 with ML-KEM / PqKem"),
+        ("dsa", "Replace DSA with ML-DSA or PqMerkle"),
+        ("rs256", "Replace JWT RS256 with PQC-signed tokens"),
+        ("es256", "Replace JWT ES256 with PQC-signed tokens"),
+        ("ps256", "Replace JWT PS256 with PQC-signed tokens"),
+        ("diffiehellman", "Replace classical DH with PqKem / ML-KEM"),
+        ("md5", "Replace broken MD5 with SHA-256 / SHA3-256"),
+        ("sha1", "Replace broken SHA-1 with SHA-256 / SHA3-256"),
+        ("sha-1", "Replace broken SHA-1 with SHA-256 / SHA3-256"),
+        ("3des", "Replace weak 3DES with AES-256-GCM / ChaCha20-Poly1305"),
+        ("tripledes", "Replace weak TripleDES with AES-256-GCM"),
+        ("rc4", "Replace broken RC4 with AES-256-GCM / ChaCha20-Poly1305"),
+    ];
+
+    let safe_tokens: &[&str] = &[
+        "pqmerkle",
+        "pqkem",
+        "pqsig",
+        "ml-kem",
+        "ml_kem",
+        "ml-dsa",
+        "ml_dsa",
+        "slh-dsa",
+        "slh_dsa",
+        "kyber",
+        "dilithium",
+        "xmss",
+        "wots",
+        "ring-lwe",
+        "sha256",
+        "sha-256",
+        "sha3-256",
+        "sha3-512",
+        "sha512",
+        "sha-512",
+        "aes-256",
+        "aes256",
+        "chacha20",
+        "hkdf",
+        "hmac-sha256",
+    ];
+
+    struct PqFinding {
+        file: String,
+        lang: &'static str,
+        line: usize,
+        primitive: &'static str,
+        remediation: &'static str,
+    }
+
+    let mut findings: Vec<PqFinding> = Vec::new();
+    let mut safe_hits: usize = 0;
+
+    for f in &files {
+        let lang = korus_security::languages::detect_language(f)
+            .map(|l| l.display_name)
+            .unwrap_or("Unknown");
+        let Ok(content) = fs::read_to_string(f) else {
+            continue;
+        };
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("//")
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*')
+                || trimmed.starts_with("--")
+                || trimmed.starts_with("<!--")
+            {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            for tok in safe_tokens {
+                if has_ascii_token(&lower, tok) {
+                    safe_hits += 1;
+                }
+            }
+            for (prim, rem) in vuln_rules {
+                if has_ascii_token(&lower, prim) {
+                    findings.push(PqFinding {
+                        file: f.display().to_string(),
+                        lang,
+                        line: idx + 1,
+                        primitive: prim,
+                        remediation: rem,
+                    });
+                }
+            }
+        }
+    }
+
+    let total_crypto = safe_hits + findings.len();
+    let readiness_pct = if total_crypto == 0 {
+        100
+    } else {
+        (safe_hits * 100) / total_crypto
+    };
+
+    println!("Korus Post-Quantum Cryptography Audit");
+    println!("  Target               : {target}");
+    println!("  Files scanned        : {} (across 80-language registry)", files.len());
+    println!("  PQC / QR crypto hits : {safe_hits}");
+    println!("  Quantum-vulnerable   : {}", findings.len());
+    println!("  PQC readiness score  : {readiness_pct}%");
+
+    for f in &findings {
+        println!(
+            "  [PQ-VULN] {}:{} [{}] `{}` — {}",
+            f.file, f.line, f.lang, f.primitive, f.remediation
+        );
+    }
+
+    if strict && !findings.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+

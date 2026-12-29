@@ -4,6 +4,7 @@ pub mod dataflow;
 pub mod features;
 pub mod kcp;
 pub mod languages;
+pub mod pqc_std;
 pub mod rules;
 
 use std::fmt;

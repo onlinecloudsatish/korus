@@ -529,22 +529,22 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 512"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 513"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
-    assert!(feat_stdout.contains("KOR-F112"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #513 [KOR-NEXT-513]"));
+    assert!(feat_stdout.contains("KOR-F113"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #514 [KOR-NEXT-514]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (513) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (514) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 513"));
-    assert!(f_out.contains("Bounded While Iterations: 513"));
-    assert!(f_out.contains("Implemented & Verified  : 512"));
+    assert!(f_out.contains("Target Feature Capacity : 514"));
+    assert!(f_out.contains("Bounded While Iterations: 514"));
+    assert!(f_out.contains("Implemented & Verified  : 513"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -1643,6 +1643,53 @@ fn e2e_kcp_wire_multiprocess_server_and_macaroon_attenuation() {
     assert!(child.wait().unwrap().success());
 }
 
+#[test]
+fn e2e_nist_fips203_mlkem768_fips202_sha3_and_rfc8439_chacha20_poly1305() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_fips_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
 
+    let f = dir.join("fips_suite.kor");
+    fs::write(
+        &f,
+        r#"fn main() -> Str {
+    // 1. Official NIST FIPS 202 SHA3-256 vector
+    assert Crypto.sha3_256("") == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    assert Crypto.sha3_256("abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
 
+    // 2. Full NIST FIPS 203 ML-KEM-768 key exchange + RFC 8439 ChaCha20-Poly1305 AEAD
+    let ek = MlKem768.keygen_ek("fips203-alice-prod-seed")
+    let dk = MlKem768.keygen_dk("fips203-alice-prod-seed")
+    let bun = MlKem768.encapsulate(ek, "fips203-rand-99")
+    let ct = MlKem768.ciphertext(bun)
+    let ss_tx = MlKem768.shared_secret(bun)
+    let ss_rx = MlKem768.decapsulate(dk, ct)
+    assert len(ss_tx) == 64
+    assert Crypto.constant_time_eq(ss_tx, ss_rx)
 
+    // Wrong private key produces implicit-rejection random key (never leaks match)
+    let wrong_dk = MlKem768.keygen_dk("fips203-eve-wrong-seed")
+    let ss_wrong = MlKem768.decapsulate(wrong_dk, ct)
+    assert Crypto.constant_time_eq(ss_tx, ss_wrong) == false
+
+    // RFC 8439 ChaCha20-Poly1305 authenticated session over ML-KEM-768 shared secret
+    let sealed = Aead.encrypt(ss_tx, "nonce-01", "confidential-wire-payload")
+    assert Aead.decrypt(ss_rx, "nonce-01", sealed) == "confidential-wire-payload"
+    "FIPS203-RFC8439-OK"
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin).args(["run", f.to_str().unwrap()]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "fips_suite failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("FIPS203-RFC8439-OK"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -795,6 +795,7 @@ impl Checker {
                         | "Eval"
                         | "Metrics"
                         | "Kcp"
+                        | "MlKem768"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1222,6 +1223,7 @@ impl Checker {
             ("Tape", "str") => Type::Str,
             ("Tape", "choice") => Type::Any,
             ("Crypto", "sha256")
+            | ("Crypto", "sha3_256")
             | ("Crypto", "hmac_sha256")
             | ("Crypto", "hkdf_sha256")
             | ("Crypto", "merkle_root")
@@ -1374,6 +1376,12 @@ impl Checker {
                 Type::Str
             }
             ("Kcp", "check_intent") => Type::Bool,
+            ("MlKem768", "keygen_ek")
+            | ("MlKem768", "keygen_dk")
+            | ("MlKem768", "encapsulate")
+            | ("MlKem768", "ciphertext")
+            | ("MlKem768", "shared_secret")
+            | ("MlKem768", "decapsulate") => Type::Str,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

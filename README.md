@@ -92,10 +92,10 @@ korus languages
    Prevents secrets from reaching logs, LLM prompts, vectors, or MCP/A2A envelopes and blocks unsanitized tainted data from SQL, OS command, path, and URL sinks.
 4. **80-Language Polyglot Cross-OS Loophole Scanner (`korus audit`)**
    Scans 80 languages (Rust, Python, JS/TS, Go, Java, C/C++, C#, PHP, Ruby, Swift, Kotlin, COBOL, ABAP, Apex, Solidity, Vyper, Cairo, Rego, Terraform, Docker, Kubernetes, PowerShell, Bash, etc.) with 290 CWE rules, multi-line taint dataflow (`KOR-DF-001..006`), and SARIF 2.1.0 / Markdown / JSON proof exports.
-5. **Post-Quantum Cryptography Suite (`PqMerkle`, `PqKem`, `PqSig`, `korus pq-audit`)**
+5. **Standards-Grade Post-Quantum Cryptography Suite (`MlKem768`, `PqMerkle`, `Aead`, `Crypto.sha3_256`, `korus pq-audit`)**
+   * `MlKem768` — NIST FIPS 203 ML-KEM-768 (`k=3`, NTT, `1184`B EK / `2400`B DK / `1088`B CT, Fujisaki-Okamoto CCA2 implicit rejection).
    * `PqMerkle` — Stateful multi-time 16-leaf XMSS-WOTS-SHA256 Merkle signatures with runtime leaf-reuse blocking.
-   * `PqKem` — Pure-Rust Ring-LWE lattice Key Encapsulation Mechanism over $\mathbb{Z}_{3329}[x]/(x^{256}+1)$.
-   * `PqSig`, `Crypto` (SHA-256, HMAC-SHA256, HKDF-SHA256, Merkle root), `Aead`, `Vault`, `ZkProof`, `Totp`, and `korus pq-audit`.
+   * `Aead` — RFC 8439 **ChaCha20-Poly1305** authenticated encryption alongside `Crypto.sha3_256` (NIST FIPS 202), `Crypto.sha256`, HMAC-SHA256, HKDF-SHA256, `Vault`, `ZkProof`, `Totp`, and `korus pq-audit`.
 
 ---
 

@@ -132,6 +132,7 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F110", "LLMOps", "Evaluation Suite (`Eval`), Key Success KPIs (`Metrics`), `korus eval` & OTLP `--otel` Export"),
     ("KOR-F111", "Protocols", "Korus Capability Protocol: XMSS-Signed Caps, Intent Guard, Toxic Output Quarantine & PQ Envelopes (`Kcp`)"),
     ("KOR-F112", "Discovery", "Always-Open N+1 Continuous Feature Frontier & Gap Search Engine (`Matrix.n_plus_1_scope` / `next_frontier`)"),
+    ("KOR-F113", "PostQuantum", "Standard NIST FIPS 202 (SHA3/SHAKE), FIPS 203 ML-KEM-768 Kyber NTT & RFC 8439 ChaCha20-Poly1305 (`MlKem768`, `Aead`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -300,7 +301,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 512);
+        assert_eq!(report.implemented_count, 513);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

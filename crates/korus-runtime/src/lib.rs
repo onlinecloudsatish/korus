@@ -2266,6 +2266,10 @@ impl Vm {
                 let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
                 Ok(Value::Str(korus_security::crypto::uuid_v4_from_seed(&seed)))
             }
+            ("Crypto", "sha3_256") => {
+                let data = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::sha3_256_hex(data.as_bytes())))
+            }
             ("Guard", "is_email") => {
                 let s = args.first().map(|v| v.to_string()).unwrap_or_default();
                 let ok = !s.contains(' ')
@@ -4143,6 +4147,37 @@ impl Vm {
                     line,
                 })?;
                 Ok(Value::Str(String::from_utf8_lossy(&pt).to_string()))
+            }
+            ("MlKem768", "keygen_ek") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::mlkem768_keygen_ek_b64(seed.as_bytes())))
+            }
+            ("MlKem768", "keygen_dk") => {
+                let seed = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::crypto::mlkem768_keygen_dk_b64(seed.as_bytes())))
+            }
+            ("MlKem768", "encapsulate") => {
+                let ek = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ent = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let (ct, ss) = korus_security::crypto::mlkem768_encaps_b64(&ek, ent.as_bytes())
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.record("mlkem768_encaps", "MlKem768", &ss[..12]);
+                Ok(Value::Str(format!("{ct}|{ss}")))
+            }
+            ("MlKem768", "ciphertext") => {
+                let bundle = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(bundle.split('|').next().unwrap_or("").to_string()))
+            }
+            ("MlKem768", "shared_secret") => {
+                let bundle = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(bundle.split('|').nth(1).unwrap_or("").to_string()))
+            }
+            ("MlKem768", "decapsulate") => {
+                let dk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ct = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let ss = korus_security::crypto::mlkem768_decaps_b64(&dk, &ct)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(ss))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

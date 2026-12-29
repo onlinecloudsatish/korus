@@ -563,55 +563,70 @@ pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Pure-Rust Encrypt-then-MAC AEAD using SHA-256 CTR keystream + HMAC-SHA256 authentication tag.
+/// Pure-Rust RFC 8439 ChaCha20-Poly1305 AEAD encryption (key/nonce normalized via HKDF/SHA-256).
 pub fn aead_encrypt_hex(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> String {
-    let enc_key = hmac_sha256_bytes(key, b"aead-enc");
-    let mac_key = hmac_sha256_bytes(key, b"aead-mac");
-    let mut ct = Vec::with_capacity(plaintext.len());
-    for (i, &b) in plaintext.iter().enumerate() {
-        let block_idx = (i / 32) as u32;
-        if i % 32 == 0 {
-            // generate 32-byte keystream block below
-        }
-        let mut ctr_in = Vec::with_capacity(enc_key.len() + nonce.len() + 4);
-        ctr_in.extend_from_slice(&enc_key);
-        ctr_in.extend_from_slice(nonce);
-        ctr_in.extend_from_slice(&block_idx.to_be_bytes());
-        let ks = sha256_bytes(&ctr_in);
-        ct.push(b ^ ks[i % 32]);
-    }
-    let mut mac_in = Vec::with_capacity(nonce.len() + ct.len());
-    mac_in.extend_from_slice(nonce);
-    mac_in.extend_from_slice(&ct);
-    let tag = hmac_sha256_bytes(&mac_key, &mac_in);
+    let k32: [u8; 32] = hmac_sha256_bytes(key, b"korus-chacha20poly1305-key");
+    let n_hash = hmac_sha256_bytes(nonce, b"korus-chacha20poly1305-nonce");
+    let n12: [u8; 12] = n_hash[..12].try_into().unwrap();
+    let (ct, tag) = crate::pqc_std::chacha20_poly1305_seal(&k32, &n12, b"", plaintext);
     format!("{}.{}", hex_encode(&ct), hex_encode(&tag))
 }
 
+/// Pure-Rust RFC 8439 ChaCha20-Poly1305 AEAD decryption with constant-time Poly1305 tag verification.
 pub fn aead_decrypt_hex(key: &[u8], nonce: &[u8], sealed: &str) -> Result<Vec<u8>, String> {
     let Some((ct_hex, tag_hex)) = sealed.split_once('.') else {
         return Err("invalid AEAD format".into());
     };
     let ct = hex_decode(ct_hex)?;
-    let mac_key = hmac_sha256_bytes(key, b"aead-mac");
-    let mut mac_in = Vec::with_capacity(nonce.len() + ct.len());
-    mac_in.extend_from_slice(nonce);
-    mac_in.extend_from_slice(&ct);
-    let expected_tag = hex_encode(&hmac_sha256_bytes(&mac_key, &mac_in));
-    if !constant_time_eq(expected_tag.as_bytes(), tag_hex.as_bytes()) {
-        return Err("AEAD authentication failed".into());
-    }
-    let enc_key = hmac_sha256_bytes(key, b"aead-enc");
-    let mut pt = Vec::with_capacity(ct.len());
-    for (i, &b) in ct.iter().enumerate() {
-        let block_idx = (i / 32) as u32;
-        let mut ctr_in = Vec::with_capacity(enc_key.len() + nonce.len() + 4);
-        ctr_in.extend_from_slice(&enc_key);
-        ctr_in.extend_from_slice(nonce);
-        ctr_in.extend_from_slice(&block_idx.to_be_bytes());
-        let ks = sha256_bytes(&ctr_in);
-        pt.push(b ^ ks[i % 32]);
-    }
-    Ok(pt)
+    let tag_vec = hex_decode(tag_hex)?;
+    let tag: [u8; 16] = tag_vec
+        .try_into()
+        .map_err(|_| "invalid Poly1305 tag length".to_string())?;
+    let k32: [u8; 32] = hmac_sha256_bytes(key, b"korus-chacha20poly1305-key");
+    let n_hash = hmac_sha256_bytes(nonce, b"korus-chacha20poly1305-nonce");
+    let n12: [u8; 12] = n_hash[..12].try_into().unwrap();
+    crate::pqc_std::chacha20_poly1305_open(&k32, &n12, b"", &ct, &tag)
+}
+
+pub fn sha3_256_hex(input: &[u8]) -> String {
+    hex_encode(&crate::pqc_std::sha3_256_bytes(input))
+}
+
+pub fn mlkem768_keygen_ek_b64(seed: &[u8]) -> String {
+    let d = crate::pqc_std::sha3_256_bytes(&[b"mlkem-d:", seed].concat());
+    let z = crate::pqc_std::sha3_256_bytes(&[b"mlkem-z:", seed].concat());
+    let (ek, _) = crate::pqc_std::mlkem768_keygen_internal(&d, &z);
+    base64url_encode(&ek)
+}
+
+pub fn mlkem768_keygen_dk_b64(seed: &[u8]) -> String {
+    let d = crate::pqc_std::sha3_256_bytes(&[b"mlkem-d:", seed].concat());
+    let z = crate::pqc_std::sha3_256_bytes(&[b"mlkem-z:", seed].concat());
+    let (_, dk) = crate::pqc_std::mlkem768_keygen_internal(&d, &z);
+    base64url_encode(&dk)
+}
+
+pub fn mlkem768_encaps_b64(ek_b64: &str, entropy: &[u8]) -> Result<(String, String), String> {
+    let ek_vec = base64_decode_bytes(ek_b64)?;
+    let ek: [u8; crate::pqc_std::MLKEM768_PK_BYTES] = ek_vec
+        .try_into()
+        .map_err(|_| "invalid ML-KEM-768 public key length (expected 1184B)".to_string())?;
+    let m = crate::pqc_std::sha3_256_bytes(&[b"mlkem-m:", entropy].concat());
+    let (ss, ct) = crate::pqc_std::mlkem768_encaps_internal(&ek, &m);
+    Ok((base64url_encode(&ct), hex_encode(&ss)))
+}
+
+pub fn mlkem768_decaps_b64(dk_b64: &str, ct_b64: &str) -> Result<String, String> {
+    let dk_vec = base64_decode_bytes(dk_b64)?;
+    let dk: [u8; crate::pqc_std::MLKEM768_SK_BYTES] = dk_vec
+        .try_into()
+        .map_err(|_| "invalid ML-KEM-768 secret key length (expected 2400B)".to_string())?;
+    let ct_vec = base64_decode_bytes(ct_b64)?;
+    let ct: [u8; crate::pqc_std::MLKEM768_CT_BYTES] = ct_vec
+        .try_into()
+        .map_err(|_| "invalid ML-KEM-768 ciphertext length (expected 1088B)".to_string())?;
+    let ss = crate::pqc_std::mlkem768_decaps_internal(&dk, &ct);
+    Ok(hex_encode(&ss))
 }
 
 /// Pure-Rust HMAC-SHA256 6-digit TOTP generator (RFC 4226 / 6238 dynamic truncation).
@@ -707,14 +722,14 @@ pub fn pq_merkle_sign_hex(seed: &[u8], leaf_idx: usize, msg: &[u8]) -> Result<St
     let lseed = xmss_leaf_seed(seed, leaf_idx);
     let wots_sig = pq_sign_hex(&lseed, msg);
 
-    let mut path = Vec::with_capacity(layers.len() - 1);
+    let mut auth_nodes = Vec::with_capacity(layers.len() - 1);
     let mut cur_idx = leaf_idx;
     for lvl in 0..(layers.len() - 1) {
         let sib = cur_idx ^ 1;
-        path.push(hex_encode(&layers[lvl][sib]));
+        auth_nodes.push(hex_encode(&layers[lvl][sib]));
         cur_idx /= 2;
     }
-    Ok(format!("{leaf_idx}|{wots_sig}|{}", path.join(",")))
+    Ok(format!("{leaf_idx}|{wots_sig}|{}", auth_nodes.join(",")))
 }
 
 /// Recovers the WOTS public key from `msg` + signature, walks the 4-level SHA-256 Merkle auth path,

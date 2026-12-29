@@ -1,0 +1,828 @@
+//! Standards-Compliant Pure-Rust Cryptography:
+//! - NIST FIPS 202: Keccak-f[1600], SHA3-256, SHA3-512, SHAKE128, SHAKE256
+//! - IETF RFC 8439: ChaCha20-Poly1305 AEAD
+//! - NIST FIPS 203: ML-KEM-768 (Module-LWE k=3, NTT, Fujisaki-Okamoto CCA2)
+//!
+//! Zero external crate dependencies (`std`-only).
+
+use crate::crypto::constant_time_eq;
+
+// ============================================================================
+// 1. NIST FIPS 202 — Keccak-f[1600], SHA3-256, SHA3-512, SHAKE128, SHAKE256
+// ============================================================================
+
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+];
+
+const KECCAK_RHO: [u32; 25] = [
+    0, 1, 62, 28, 27,
+    36, 44, 6, 55, 20,
+    3, 10, 43, 25, 39,
+    41, 45, 15, 21, 8,
+    18, 2, 61, 56, 14,
+];
+
+const KECCAK_PI: [usize; 25] = [
+    0, 10, 20, 5, 15,
+    16, 1, 11, 21, 6,
+    7, 17, 2, 12, 22,
+    23, 8, 18, 3, 13,
+    14, 24, 9, 19, 4,
+];
+
+fn keccak_f1600(st: &mut [u64; 25]) {
+    for &rc in &KECCAK_RC {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        }
+        let mut d = [0u64; 5];
+        for x in 0..5 {
+            d[x] = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+        }
+        for i in 0..25 {
+            st[i] ^= d[i % 5];
+        }
+
+        let mut b = [0u64; 25];
+        for i in 0..25 {
+            b[KECCAK_PI[i]] = st[i].rotate_left(KECCAK_RHO[i]);
+        }
+
+        for y in (0..25).step_by(5) {
+            for x in 0..5 {
+                let b0 = b[y + x];
+                let b1 = b[y + (x + 1) % 5];
+                let b2 = b[y + (x + 2) % 5];
+                st[y + x] = b0 ^ ((!b1) & b2);
+            }
+        }
+        st[0] ^= rc;
+    }
+}
+
+fn keccak_sponge(rate: usize, ds_byte: u8, input: &[u8], out_len: usize) -> Vec<u8> {
+    let mut st = [0u64; 25];
+    let mut offset = 0usize;
+    while offset + rate <= input.len() {
+        for i in 0..(rate / 8) {
+            let off = offset + i * 8;
+            let lane = u64::from_le_bytes(input[off..off + 8].try_into().unwrap());
+            st[i] ^= lane;
+        }
+        keccak_f1600(&mut st);
+        offset += rate;
+    }
+
+    let mut block = vec![0u8; rate];
+    let rem = &input[offset..];
+    block[..rem.len()].copy_from_slice(rem);
+    block[rem.len()] ^= ds_byte;
+    block[rate - 1] ^= 0x80;
+    for i in 0..(rate / 8) {
+        let off = i * 8;
+        let lane = u64::from_le_bytes(block[off..off + 8].try_into().unwrap());
+        st[i] ^= lane;
+    }
+    keccak_f1600(&mut st);
+
+    let mut out = Vec::with_capacity(out_len);
+    while out.len() < out_len {
+        for i in 0..(rate / 8) {
+            let bytes = st[i].to_le_bytes();
+            let take = (out_len - out.len()).min(8);
+            out.extend_from_slice(&bytes[..take]);
+            if out.len() == out_len {
+                return out;
+            }
+        }
+        keccak_f1600(&mut st);
+    }
+    out
+}
+
+pub fn sha3_256_bytes(input: &[u8]) -> [u8; 32] {
+    keccak_sponge(136, 0x06, input, 32).try_into().unwrap()
+}
+
+pub fn sha3_512_bytes(input: &[u8]) -> [u8; 64] {
+    keccak_sponge(72, 0x06, input, 64).try_into().unwrap()
+}
+
+pub fn shake128_bytes(input: &[u8], out_len: usize) -> Vec<u8> {
+    keccak_sponge(168, 0x1f, input, out_len)
+}
+
+pub fn shake256_bytes(input: &[u8], out_len: usize) -> Vec<u8> {
+    keccak_sponge(136, 0x1f, input, out_len)
+}
+
+// ============================================================================
+// 2. IETF RFC 8439 — ChaCha20-Poly1305 AEAD
+// ============================================================================
+
+#[inline]
+fn chacha_quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut state = [
+        0x61707865,
+        0x3320646e,
+        0x79622d32,
+        0x6b206574,
+        u32::from_le_bytes(key[0..4].try_into().unwrap()),
+        u32::from_le_bytes(key[4..8].try_into().unwrap()),
+        u32::from_le_bytes(key[8..12].try_into().unwrap()),
+        u32::from_le_bytes(key[12..16].try_into().unwrap()),
+        u32::from_le_bytes(key[16..20].try_into().unwrap()),
+        u32::from_le_bytes(key[20..24].try_into().unwrap()),
+        u32::from_le_bytes(key[24..28].try_into().unwrap()),
+        u32::from_le_bytes(key[28..32].try_into().unwrap()),
+        counter,
+        u32::from_le_bytes(nonce[0..4].try_into().unwrap()),
+        u32::from_le_bytes(nonce[4..8].try_into().unwrap()),
+        u32::from_le_bytes(nonce[8..12].try_into().unwrap()),
+    ];
+    let init = state;
+    for _ in 0..10 {
+        chacha_quarter_round(&mut state, 0, 4, 8, 12);
+        chacha_quarter_round(&mut state, 1, 5, 9, 13);
+        chacha_quarter_round(&mut state, 2, 6, 10, 14);
+        chacha_quarter_round(&mut state, 3, 7, 11, 15);
+        chacha_quarter_round(&mut state, 0, 5, 10, 15);
+        chacha_quarter_round(&mut state, 1, 6, 11, 12);
+        chacha_quarter_round(&mut state, 2, 7, 8, 13);
+        chacha_quarter_round(&mut state, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let w = state[i].wrapping_add(init[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&w);
+    }
+    out
+}
+
+fn chacha20_xor(key: &[u8; 32], init_ctr: u32, nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut ctr = init_ctr;
+    for chunk in data.chunks(64) {
+        let ks = chacha20_block(key, ctr, nonce);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+        ctr = ctr.wrapping_add(1);
+    }
+    out
+}
+
+/// Exact RFC 8439 §2.5 Poly1305 authenticator using base-2^26 5-limb modular reduction mod (2^130 - 5).
+fn poly1305_tag(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    let t0 = u32::from_le_bytes(otk[0..4].try_into().unwrap());
+    let t1 = u32::from_le_bytes(otk[4..8].try_into().unwrap());
+    let t2 = u32::from_le_bytes(otk[8..12].try_into().unwrap());
+    let t3 = u32::from_le_bytes(otk[12..16].try_into().unwrap());
+
+    let r0 = (t0 & 0x03ff_ffff) as u128;
+    let r1 = (((t0 >> 26) | (t1 << 6)) & 0x03ff_ff03) as u128;
+    let r2 = (((t1 >> 20) | (t2 << 12)) & 0x03ff_c0ff) as u128;
+    let r3 = (((t2 >> 14) | (t3 << 18)) & 0x03f0_3fff) as u128;
+    let r4 = ((t3 >> 8) & 0x000f_ffff) as u128;
+
+    let s1 = r1 * 5;
+    let s2 = r2 * 5;
+    let s3 = r3 * 5;
+    let s4 = r4 * 5;
+
+    let mut h0: u128 = 0;
+    let mut h1: u128 = 0;
+    let mut h2: u128 = 0;
+    let mut h3: u128 = 0;
+    let mut h4: u128 = 0;
+
+    for chunk in msg.chunks(16) {
+        let mut blk = [0u8; 17];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        blk[chunk.len()] = 1;
+
+        let w0 = u32::from_le_bytes(blk[0..4].try_into().unwrap()) as u128;
+        let w1 = u32::from_le_bytes(blk[4..8].try_into().unwrap()) as u128;
+        let w2 = u32::from_le_bytes(blk[8..12].try_into().unwrap()) as u128;
+        let w3 = u32::from_le_bytes(blk[12..16].try_into().unwrap()) as u128;
+
+        h0 += w0 & 0x03ff_ffff;
+        h1 += ((w0 >> 26) | (w1 << 6)) & 0x03ff_ffff;
+        h2 += ((w1 >> 20) | (w2 << 12)) & 0x03ff_ffff;
+        h3 += ((w2 >> 14) | (w3 << 18)) & 0x03ff_ffff;
+        h4 += (w3 >> 8) | ((blk[16] as u128) << 24);
+
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+        let mut c = d0 >> 26;
+        h0 = d0 & 0x03ff_ffff;
+        d1 += c;
+        c = d1 >> 26;
+        h1 = d1 & 0x03ff_ffff;
+        d2 += c;
+        c = d2 >> 26;
+        h2 = d2 & 0x03ff_ffff;
+        d3 += c;
+        c = d3 >> 26;
+        h3 = d3 & 0x03ff_ffff;
+        d4 += c;
+        c = d4 >> 26;
+        h4 = d4 & 0x03ff_ffff;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x03ff_ffff;
+        h1 += c;
+    }
+
+    let mut c = h1 >> 26;
+    h1 &= 0x03ff_ffff;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x03ff_ffff;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x03ff_ffff;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x03ff_ffff;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x03ff_ffff;
+    h1 += c;
+
+    let mut g0 = h0 + 5;
+    c = g0 >> 26;
+    g0 &= 0x03ff_ffff;
+    let mut g1 = h1 + c;
+    c = g1 >> 26;
+    g1 &= 0x03ff_ffff;
+    let mut g2 = h2 + c;
+    c = g2 >> 26;
+    g2 &= 0x03ff_ffff;
+    let mut g3 = h3 + c;
+    c = g3 >> 26;
+    g3 &= 0x03ff_ffff;
+    let g4 = (h4 + c).wrapping_sub(1 << 26);
+
+    let mask = (g4 >> 127).wrapping_sub(1);
+    let nmask = !mask;
+    h0 = (h0 & nmask) | (g0 & mask);
+    h1 = (h1 & nmask) | (g1 & mask);
+    h2 = (h2 & nmask) | (g2 & mask);
+    h3 = (h3 & nmask) | (g3 & mask);
+    h4 = (h4 & nmask) | (g4 & mask);
+
+    let f0 = ((h0 | (h1 << 26)) & 0xffff_ffff) + (u32::from_le_bytes(otk[16..20].try_into().unwrap()) as u128);
+    let mut f1 = (((h1 >> 6) | (h2 << 20)) & 0xffff_ffff) + (u32::from_le_bytes(otk[20..24].try_into().unwrap()) as u128);
+    let mut f2 = (((h2 >> 12) | (h3 << 14)) & 0xffff_ffff) + (u32::from_le_bytes(otk[24..28].try_into().unwrap()) as u128);
+    let mut f3 = (((h3 >> 18) | (h4 << 8)) & 0xffff_ffff) + (u32::from_le_bytes(otk[28..32].try_into().unwrap()) as u128);
+
+    f1 += f0 >> 32;
+    f2 += f1 >> 32;
+    f3 += f2 >> 32;
+
+    let mut tag = [0u8; 16];
+    tag[0..4].copy_from_slice(&(f0 as u32).to_le_bytes());
+    tag[4..8].copy_from_slice(&(f1 as u32).to_le_bytes());
+    tag[8..12].copy_from_slice(&(f2 as u32).to_le_bytes());
+    tag[12..16].copy_from_slice(&(f3 as u32).to_le_bytes());
+    tag
+}
+
+fn poly1305_aead_input(aad: &[u8], ct: &[u8]) -> Vec<u8> {
+    let aad_pad = (16 - (aad.len() % 16)) % 16;
+    let ct_pad = (16 - (ct.len() % 16)) % 16;
+    let mut out = Vec::with_capacity(aad.len() + aad_pad + ct.len() + ct_pad + 16);
+    out.extend_from_slice(aad);
+    out.extend(std::iter::repeat_n(0u8, aad_pad));
+    out.extend_from_slice(ct);
+    out.extend(std::iter::repeat_n(0u8, ct_pad));
+    out.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+    out
+}
+
+pub fn chacha20_poly1305_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let blk0 = chacha20_block(key, 0, nonce);
+    let otk: [u8; 32] = blk0[..32].try_into().unwrap();
+    let ct = chacha20_xor(key, 1, nonce, plaintext);
+    let mac_data = poly1305_aead_input(aad, &ct);
+    let tag = poly1305_tag(&otk, &mac_data);
+    (ct, tag)
+}
+
+pub fn chacha20_poly1305_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    let blk0 = chacha20_block(key, 0, nonce);
+    let otk: [u8; 32] = blk0[..32].try_into().unwrap();
+    let mac_data = poly1305_aead_input(aad, ct);
+    let expected = poly1305_tag(&otk, &mac_data);
+    if !constant_time_eq(&expected, tag) {
+        return Err("ChaCha20-Poly1305 AEAD authentication failed".into());
+    }
+    Ok(chacha20_xor(key, 1, nonce, ct))
+}
+
+// ============================================================================
+// 3. NIST FIPS 203 — ML-KEM-768 (k=3, n=256, q=3329, NTT, CBD eta=2, CCA2)
+// ============================================================================
+
+const MLKEM_N: usize = 256;
+const MLKEM_Q: i32 = 3329;
+const MLKEM_K: usize = 3;
+const MLKEM_ETA: usize = 2;
+
+pub const MLKEM768_PK_BYTES: usize = 1184;
+pub const MLKEM768_SK_BYTES: usize = 2400;
+pub const MLKEM768_CT_BYTES: usize = 1088;
+
+fn bitrev7(x: usize) -> usize {
+    let mut r = 0usize;
+    for b in 0..7 {
+        if (x >> b) & 1 == 1 {
+            r |= 1 << (6 - b);
+        }
+    }
+    r
+}
+
+fn mod_pow(mut base: i32, mut exp: usize) -> i32 {
+    let mut res = 1i32;
+    base = base.rem_euclid(MLKEM_Q);
+    while exp > 0 {
+        if exp & 1 == 1 {
+            res = (res * base).rem_euclid(MLKEM_Q);
+        }
+        base = (base * base).rem_euclid(MLKEM_Q);
+        exp >>= 1;
+    }
+    res
+}
+
+fn ntt(mut f: [i32; MLKEM_N]) -> [i32; MLKEM_N] {
+    let mut k = 1usize;
+    let mut len = 128usize;
+    while len >= 2 {
+        let mut start = 0usize;
+        while start < MLKEM_N {
+            let zeta = mod_pow(17, bitrev7(k));
+            k += 1;
+            for j in start..(start + len) {
+                let t = (zeta * f[j + len]).rem_euclid(MLKEM_Q);
+                f[j + len] = (f[j] - t).rem_euclid(MLKEM_Q);
+                f[j] = (f[j] + t).rem_euclid(MLKEM_Q);
+            }
+            start += 2 * len;
+        }
+        len >>= 1;
+    }
+    f
+}
+
+fn inv_ntt(mut f: [i32; MLKEM_N]) -> [i32; MLKEM_N] {
+    let mut k = 127usize;
+    let mut len = 2usize;
+    while len <= 128 {
+        let mut start = 0usize;
+        while start < MLKEM_N {
+            let zeta = mod_pow(17, bitrev7(k));
+            k = k.saturating_sub(1);
+            for j in start..(start + len) {
+                let t = f[j];
+                f[j] = (t + f[j + len]).rem_euclid(MLKEM_Q);
+                f[j + len] = (zeta * (f[j + len] - t)).rem_euclid(MLKEM_Q);
+            }
+            start += 2 * len;
+        }
+        len <<= 1;
+    }
+    // Multiply by 128^-1 mod 3329 = 3303
+    for c in &mut f {
+        *c = (*c * 3303).rem_euclid(MLKEM_Q);
+    }
+    f
+}
+
+fn multiply_ntts(f: &[i32; MLKEM_N], g: &[i32; MLKEM_N]) -> [i32; MLKEM_N] {
+    let mut h = [0i32; MLKEM_N];
+    for i in 0..128 {
+        let gamma = mod_pow(17, 2 * bitrev7(i) + 1);
+        let a0 = f[2 * i];
+        let a1 = f[2 * i + 1];
+        let b0 = g[2 * i];
+        let b1 = g[2 * i + 1];
+        h[2 * i] = (a0 * b0 + ((a1 * b1).rem_euclid(MLKEM_Q) * gamma)).rem_euclid(MLKEM_Q);
+        h[2 * i + 1] = (a0 * b1 + a1 * b0).rem_euclid(MLKEM_Q);
+    }
+    h
+}
+
+fn poly_add(a: &[i32; MLKEM_N], b: &[i32; MLKEM_N]) -> [i32; MLKEM_N] {
+    let mut out = [0i32; MLKEM_N];
+    for i in 0..MLKEM_N {
+        out[i] = (a[i] + b[i]).rem_euclid(MLKEM_Q);
+    }
+    out
+}
+
+fn poly_sub(a: &[i32; MLKEM_N], b: &[i32; MLKEM_N]) -> [i32; MLKEM_N] {
+    let mut out = [0i32; MLKEM_N];
+    for i in 0..MLKEM_N {
+        out[i] = (a[i] - b[i]).rem_euclid(MLKEM_Q);
+    }
+    out
+}
+
+fn sample_ntt(rho: &[u8; 32], j: u8, i: u8) -> [i32; MLKEM_N] {
+    let mut seed = Vec::with_capacity(34);
+    seed.extend_from_slice(rho);
+    seed.push(j);
+    seed.push(i);
+    // SHAKE128 squeeze enough bytes for 256 rejections (~512-600 bytes)
+    let stream = shake128_bytes(&seed, 840);
+    let mut a = [0i32; MLKEM_N];
+    let mut idx = 0usize;
+    let mut pos = 0usize;
+    while idx < MLKEM_N && pos + 2 < stream.len() {
+        let d1 = (stream[pos] as i32) + 256 * ((stream[pos + 1] as i32) & 0x0f);
+        let d2 = ((stream[pos + 1] as i32) >> 4) + 16 * (stream[pos + 2] as i32);
+        if d1 < MLKEM_Q {
+            a[idx] = d1;
+            idx += 1;
+        }
+        if d2 < MLKEM_Q && idx < MLKEM_N {
+            a[idx] = d2;
+            idx += 1;
+        }
+        pos += 3;
+    }
+    a
+}
+
+fn prf_eta2(s: &[u8; 32], b: u8) -> [u8; 128] {
+    let mut inp = [0u8; 33];
+    inp[..32].copy_from_slice(s);
+    inp[32] = b;
+    shake256_bytes(&inp, 64 * MLKEM_ETA).try_into().unwrap()
+}
+
+fn sample_poly_cbd2(bytes: &[u8; 128]) -> [i32; MLKEM_N] {
+    let mut f = [0i32; MLKEM_N];
+    for i in 0..MLKEM_N {
+        let byte_idx = i / 2;
+        let shift = (i % 2) * 4;
+        let nib = (bytes[byte_idx] >> shift) & 0x0f;
+        let x = ((nib & 1) + ((nib >> 1) & 1)) as i32;
+        let y = (((nib >> 2) & 1) + ((nib >> 3) & 1)) as i32;
+        f[i] = (x - y).rem_euclid(MLKEM_Q);
+    }
+    f
+}
+
+fn compress_d(d: u32, x: i32) -> u16 {
+    let num = ((x as u32) << d) + 1664;
+    let q = (num / 3329) & ((1u32 << d) - 1);
+    q as u16
+}
+
+fn decompress_d(d: u32, y: u16) -> i32 {
+    let num = ((y as u32) * 3329) + (1u32 << (d - 1));
+    (num >> d) as i32
+}
+
+fn byte_encode(d: usize, coeffs: &[u16; MLKEM_N]) -> Vec<u8> {
+    let mut out = vec![0u8; 32 * d];
+    let mut bit_pos = 0usize;
+    for &c in coeffs {
+        for b in 0..d {
+            if (c >> b) & 1 == 1 {
+                out[bit_pos / 8] |= 1 << (bit_pos % 8);
+            }
+            bit_pos += 1;
+        }
+    }
+    out
+}
+
+fn byte_decode(d: usize, bytes: &[u8]) -> [u16; MLKEM_N] {
+    let mut coeffs = [0u16; MLKEM_N];
+    let mut bit_pos = 0usize;
+    for coeff in &mut coeffs {
+        let mut val = 0u16;
+        for b in 0..d {
+            if (bytes[bit_pos / 8] >> (bit_pos % 8)) & 1 == 1 {
+                val |= 1 << b;
+            }
+            bit_pos += 1;
+        }
+        *coeff = if d == 12 { val % (MLKEM_Q as u16) } else { val };
+    }
+    coeffs
+}
+
+fn k_pke_keygen(d: &[u8; 32]) -> ([u8; MLKEM768_PK_BYTES], [u8; 1152]) {
+    let mut g_in = [0u8; 33];
+    g_in[..32].copy_from_slice(d);
+    g_in[32] = MLKEM_K as u8;
+    let g = sha3_512_bytes(&g_in);
+    let rho: [u8; 32] = g[..32].try_into().unwrap();
+    let sigma: [u8; 32] = g[32..].try_into().unwrap();
+
+    let mut n_ctr = 0u8;
+    let mut a_hat = [[[0i32; MLKEM_N]; MLKEM_K]; MLKEM_K];
+    for i in 0..MLKEM_K {
+        for j in 0..MLKEM_K {
+            a_hat[i][j] = sample_ntt(&rho, j as u8, i as u8);
+        }
+    }
+    let mut s_hat = [[0i32; MLKEM_N]; MLKEM_K];
+    let mut e_hat = [[0i32; MLKEM_N]; MLKEM_K];
+    for i in 0..MLKEM_K {
+        s_hat[i] = ntt(sample_poly_cbd2(&prf_eta2(&sigma, n_ctr)));
+        n_ctr += 1;
+    }
+    for i in 0..MLKEM_K {
+        e_hat[i] = ntt(sample_poly_cbd2(&prf_eta2(&sigma, n_ctr)));
+        n_ctr += 1;
+    }
+
+    let mut ek_pke = [0u8; MLKEM768_PK_BYTES];
+    let mut dk_pke = [0u8; 1152];
+    for i in 0..MLKEM_K {
+        let mut t = [0i32; MLKEM_N];
+        for j in 0..MLKEM_K {
+            t = poly_add(&t, &multiply_ntts(&a_hat[i][j], &s_hat[j]));
+        }
+        t = poly_add(&t, &e_hat[i]);
+        let t_u16: [u16; MLKEM_N] = t.map(|c| c as u16);
+        let s_u16: [u16; MLKEM_N] = s_hat[i].map(|c| c as u16);
+        ek_pke[i * 384..(i + 1) * 384].copy_from_slice(&byte_encode(12, &t_u16));
+        dk_pke[i * 384..(i + 1) * 384].copy_from_slice(&byte_encode(12, &s_u16));
+    }
+    ek_pke[1152..1184].copy_from_slice(&rho);
+    (ek_pke, dk_pke)
+}
+
+fn k_pke_encrypt(ek_pke: &[u8; MLKEM768_PK_BYTES], m: &[u8; 32], r: &[u8; 32]) -> [u8; MLKEM768_CT_BYTES] {
+    let mut t_hat = [[0i32; MLKEM_N]; MLKEM_K];
+    for i in 0..MLKEM_K {
+        t_hat[i] = byte_decode(12, &ek_pke[i * 384..(i + 1) * 384]).map(|c| c as i32);
+    }
+    let rho: [u8; 32] = ek_pke[1152..1184].try_into().unwrap();
+
+    let mut y = [[0i32; MLKEM_N]; MLKEM_K];
+    let mut e1 = [[0i32; MLKEM_N]; MLKEM_K];
+    let mut n_ctr = 0u8;
+    for i in 0..MLKEM_K {
+        y[i] = ntt(sample_poly_cbd2(&prf_eta2(r, n_ctr)));
+        n_ctr += 1;
+    }
+    for i in 0..MLKEM_K {
+        e1[i] = sample_poly_cbd2(&prf_eta2(r, n_ctr));
+        n_ctr += 1;
+    }
+    let e2 = sample_poly_cbd2(&prf_eta2(r, n_ctr));
+
+    let mut ct = [0u8; MLKEM768_CT_BYTES];
+    // u = InvNTT(A^T * y) + e1
+    for i in 0..MLKEM_K {
+        let mut u_hat = [0i32; MLKEM_N];
+        for j in 0..MLKEM_K {
+            let a_ji = sample_ntt(&rho, i as u8, j as u8);
+            u_hat = poly_add(&u_hat, &multiply_ntts(&a_ji, &y[j]));
+        }
+        let u_i = poly_add(&inv_ntt(u_hat), &e1[i]);
+        let u_comp: [u16; MLKEM_N] = u_i.map(|c| compress_d(10, c));
+        ct[i * 320..(i + 1) * 320].copy_from_slice(&byte_encode(10, &u_comp));
+    }
+
+    // v = InvNTT(t_hat^T * y) + e2 + Decompress_1(m)
+    let mut v_hat = [0i32; MLKEM_N];
+    for j in 0..MLKEM_K {
+        v_hat = poly_add(&v_hat, &multiply_ntts(&t_hat[j], &y[j]));
+    }
+    let mu_u16 = byte_decode(1, m);
+    let mu: [i32; MLKEM_N] = mu_u16.map(|b| decompress_d(1, b));
+    let v = poly_add(&poly_add(&inv_ntt(v_hat), &e2), &mu);
+    let v_comp: [u16; MLKEM_N] = v.map(|c| compress_d(4, c));
+    ct[960..1088].copy_from_slice(&byte_encode(4, &v_comp));
+    ct
+}
+
+fn k_pke_decrypt(dk_pke: &[u8; 1152], ct: &[u8; MLKEM768_CT_BYTES]) -> [u8; 32] {
+    let mut u = [[0i32; MLKEM_N]; MLKEM_K];
+    for i in 0..MLKEM_K {
+        u[i] = byte_decode(10, &ct[i * 320..(i + 1) * 320]).map(|y| decompress_d(10, y));
+    }
+    let v = byte_decode(4, &ct[960..1088]).map(|y| decompress_d(4, y));
+
+    let mut s_hat = [[0i32; MLKEM_N]; MLKEM_K];
+    for i in 0..MLKEM_K {
+        s_hat[i] = byte_decode(12, &dk_pke[i * 384..(i + 1) * 384]).map(|c| c as i32);
+    }
+
+    let mut su_hat = [0i32; MLKEM_N];
+    for i in 0..MLKEM_K {
+        su_hat = poly_add(&su_hat, &multiply_ntts(&s_hat[i], &ntt(u[i])));
+    }
+    let w = poly_sub(&v, &inv_ntt(su_hat));
+    let m_comp: [u16; MLKEM_N] = w.map(|c| compress_d(1, c));
+    byte_encode(1, &m_comp).try_into().unwrap()
+}
+
+/// NIST FIPS 203 ML-KEM.KeyGen_internal (`k=3`, 1184B public key, 2400B secret key).
+pub fn mlkem768_keygen_internal(
+    d: &[u8; 32],
+    z: &[u8; 32],
+) -> ([u8; MLKEM768_PK_BYTES], [u8; MLKEM768_SK_BYTES]) {
+    let (ek, dk_pke) = k_pke_keygen(d);
+    let mut dk = [0u8; MLKEM768_SK_BYTES];
+    dk[0..1152].copy_from_slice(&dk_pke);
+    dk[1152..2336].copy_from_slice(&ek);
+    dk[2336..2368].copy_from_slice(&sha3_256_bytes(&ek));
+    dk[2368..2400].copy_from_slice(z);
+    (ek, dk)
+}
+
+/// NIST FIPS 203 ML-KEM.Encaps_internal (`1088`B ciphertext, `32`B shared secret).
+pub fn mlkem768_encaps_internal(
+    ek: &[u8; MLKEM768_PK_BYTES],
+    m: &[u8; 32],
+) -> ([u8; 32], [u8; MLKEM768_CT_BYTES]) {
+    let h_ek = sha3_256_bytes(ek);
+    let mut g_in = [0u8; 64];
+    g_in[..32].copy_from_slice(m);
+    g_in[32..].copy_from_slice(&h_ek);
+    let kr = sha3_512_bytes(&g_in);
+    let k: [u8; 32] = kr[..32].try_into().unwrap();
+    let r: [u8; 32] = kr[32..].try_into().unwrap();
+    let ct = k_pke_encrypt(ek, m, &r);
+    (k, ct)
+}
+
+/// NIST FIPS 203 ML-KEM.Decaps_internal with Fujisaki-Okamoto implicit rejection (`32`B shared secret).
+pub fn mlkem768_decaps_internal(
+    dk: &[u8; MLKEM768_SK_BYTES],
+    ct: &[u8; MLKEM768_CT_BYTES],
+) -> [u8; 32] {
+    let dk_pke: &[u8; 1152] = dk[0..1152].try_into().unwrap();
+    let ek_pke: &[u8; MLKEM768_PK_BYTES] = dk[1152..2336].try_into().unwrap();
+    let h: &[u8; 32] = dk[2336..2368].try_into().unwrap();
+    let z: &[u8; 32] = dk[2368..2400].try_into().unwrap();
+
+    let m_prime = k_pke_decrypt(dk_pke, ct);
+    let mut g_in = [0u8; 64];
+    g_in[..32].copy_from_slice(&m_prime);
+    g_in[32..].copy_from_slice(h);
+    let kr_prime = sha3_512_bytes(&g_in);
+    let mut k_prime: [u8; 32] = kr_prime[..32].try_into().unwrap();
+    let r_prime: [u8; 32] = kr_prime[32..].try_into().unwrap();
+
+    let mut j_in = [0u8; 32 + MLKEM768_CT_BYTES];
+    j_in[..32].copy_from_slice(z);
+    j_in[32..].copy_from_slice(ct);
+    let k_bar: [u8; 32] = shake256_bytes(&j_in, 32).try_into().unwrap();
+
+    let c_prime = k_pke_encrypt(ek_pke, &m_prime, &r_prime);
+    let valid = constant_time_eq(ct, &c_prime);
+    let mask = if valid { 0xffu8 } else { 0x00u8 };
+    for i in 0..32 {
+        k_prime[i] = (k_prime[i] & mask) | (k_bar[i] & !mask);
+    }
+    k_prime
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{hex_decode, hex_encode};
+
+    #[test]
+    fn fips202_sha3_and_shake_match_official_nist_kat_vectors() {
+        assert_eq!(
+            hex_encode(&sha3_256_bytes(b"")),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            hex_encode(&sha3_256_bytes(b"abc")),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        assert_eq!(
+            hex_encode(&sha3_512_bytes(b"")),
+            "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+        );
+        assert_eq!(
+            hex_encode(&shake128_bytes(b"abc", 32)),
+            "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8"
+        );
+        assert_eq!(
+            hex_encode(&shake256_bytes(b"abc", 32)),
+            "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
+        );
+    }
+
+    #[test]
+    fn rfc8439_chacha20_poly1305_matches_official_section_2_8_2_vector() {
+        let key: [u8; 32] = hex_decode(
+            "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let nonce: [u8; 12] = hex_decode("070000004041424344454647")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let aad = hex_decode("50515253c0c1c2c3c4c5c6c7").unwrap();
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+
+        let (ct, auth_mac) = chacha20_poly1305_seal(&key, &nonce, &aad, pt);
+        assert_eq!(
+            hex_encode(&ct),
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+        );
+        assert_eq!(hex_encode(&auth_mac), "1ae10b594f09e26a7e902ecbd0600691");
+
+        let decrypted = chacha20_poly1305_open(&key, &nonce, &aad, &ct, &auth_mac).unwrap();
+        assert_eq!(decrypted, pt);
+
+        // Tampered AAD or tag must fail
+        assert!(chacha20_poly1305_open(&key, &nonce, b"tampered", &ct, &auth_mac).is_err());
+    }
+
+    #[test]
+    fn fips203_ml_kem_768_exact_sizes_shared_secret_and_implicit_rejection() {
+        let d = sha3_256_bytes(b"nist-mlkem768-seed-d");
+        let z = sha3_256_bytes(b"nist-mlkem768-seed-z");
+        let m = sha3_256_bytes(b"nist-mlkem768-ephemeral-m");
+
+        let (ek, dk) = mlkem768_keygen_internal(&d, &z);
+        assert_eq!(ek.len(), 1184);
+        assert_eq!(dk.len(), 2400);
+
+        let (ss_tx, mut ct) = mlkem768_encaps_internal(&ek, &m);
+        assert_eq!(ct.len(), 1088);
+
+        let ss_rx = mlkem768_decaps_internal(&dk, &ct);
+        assert_eq!(ss_tx, ss_rx);
+
+        // Bit-flip ciphertext triggers FIPS 203 FO implicit rejection (returns J(z||c) != ss_tx)
+        ct[0] ^= 0x01;
+        let ss_rej = mlkem768_decaps_internal(&dk, &ct);
+        assert_ne!(ss_tx, ss_rej);
+    }
+}

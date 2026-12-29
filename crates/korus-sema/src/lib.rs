@@ -784,6 +784,16 @@ impl Checker {
                         | "Sandbox"
                         | "PqMerkle"
                         | "PqKem"
+                        | "ToT"
+                        | "Vector"
+                        | "AgentMemory"
+                        | "HumanGate"
+                        | "Mcp"
+                        | "A2A"
+                        | "Skill"
+                        | "Rag"
+                        | "Eval"
+                        | "Metrics"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -1294,6 +1304,58 @@ impl Checker {
             | ("PqKem", "ciphertext")
             | ("PqKem", "shared_secret")
             | ("PqKem", "decapsulate") => Type::Str,
+            ("ToT", "create") | ("ToT", "branch") => Type::Str,
+            ("ToT", "best_path") => Type::List(Box::new(Type::Str)),
+            ("ToT", "prune") => Type::Int,
+            ("Vector", "upsert") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot be indexed into `Vector.upsert`",
+                    );
+                }
+                Type::Bool
+            }
+            ("Vector", "search") | ("Vector", "rerank") => Type::List(Box::new(Type::Str)),
+            ("Vector", "similarity") => Type::Int,
+            ("AgentMemory", "remember") | ("AgentMemory", "forget") => Type::Bool,
+            ("AgentMemory", "recall") => Type::List(Box::new(Type::Str)),
+            ("AgentMemory", "snapshot_tier") => Type::Int,
+            ("HumanGate", "set_policy") => Type::Unit,
+            ("HumanGate", "approve") | ("HumanGate", "interrupt") => Type::Bool,
+            ("HumanGate", "resume") | ("HumanGate", "status") => Type::Str,
+            ("Mcp", "register_tool") | ("Mcp", "tools_list") => Type::Str,
+            ("Mcp", "call_envelope") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Mcp.call_envelope`",
+                    );
+                }
+                Type::Str
+            }
+            ("A2A", "card") | ("A2A", "complete_task") | ("A2A", "task_status") => Type::Str,
+            ("A2A", "send_task") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `A2A.send_task`",
+                    );
+                }
+                Type::Str
+            }
+            ("Skill", "register") => Type::Bool,
+            ("Skill", "match_skills") => Type::List(Box::new(Type::Str)),
+            ("Skill", "load") => Type::Str,
+            ("Rag", "route") | ("Rag", "corrective_retrieve") => Type::Str,
+            ("Rag", "grade_relevance") => Type::Int,
+            ("Eval", "exact") | ("Eval", "faithfulness") | ("Eval", "rubric") => Type::Int,
+            ("Metrics", "record_task") => Type::Unit,
+            ("Metrics", "success_rate_pct")
+            | ("Metrics", "avg_latency_ms")
+            | ("Metrics", "escalation_rate_pct")
+            | ("Metrics", "tool_accuracy_pct") => Type::Int,
+            ("Metrics", "report") | ("Metrics", "export_otel") => Type::Str,
             ("Llm", "complete") | ("Llm", "chat") => {
                 self.require_capability("Llm", span);
                 if args.iter().any(|t| t.contains_secret()) {

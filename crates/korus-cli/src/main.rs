@@ -41,6 +41,7 @@ fn main() {
         "pkg" => tools::cmd_pkg(&args[2..]),
         "sandbox" => tools::cmd_sandbox(&args[2..]),
         "pq-audit" => tools::cmd_pq_audit(&args[2..]),
+        "eval" => cmd_eval(&args[2..]),
         "help" | "--help" | "-h" => {
             print_help();
             0
@@ -61,11 +62,12 @@ fn print_help() {
          \n\
          USAGE:\n\
            korus check <file_or_dir> [--cache]    Type, capability, and protocol check\n\
-           korus run <file.kor> [--fn NAME] [--trace OUT.json]\n\
+           korus run <file.kor> [--fn NAME] [--trace OUT.json] [--otel OUT.json]\n\
                                                   Compile and execute workflow/main\n\
            korus compile <file.kor> [--out BIN] [--emit-c FILE.c]\n\
                                                   Compile Korus AST ahead-of-time to native binary via C99\n\
            korus test <file_or_dir>               Run all Korus `test` blocks\n\
+           korus eval <file_or_dir>               Run LLMOps eval suites & report Key Success Metrics\n\
            korus fuzz <file_or_dir> [--runs N]    Run property-based fuzz tests with shrinking\n\
            korus audit <path> [--os linux,macos,windows|all] [--format human|json|sarif|md] [--proof OUT] [--strict]\n\
                                                   Scan project for cross-OS loopholes & generate proofs\n\
@@ -211,11 +213,12 @@ fn cmd_check(args: &[String]) -> i32 {
 
 fn cmd_run(args: &[String]) -> i32 {
     let Some(file) = args.first() else {
-        eprintln!("usage: korus run <file.kor> [--fn NAME] [--trace OUT.json]");
+        eprintln!("usage: korus run <file.kor> [--fn NAME] [--trace OUT.json] [--otel OUT.json]");
         return 1;
     };
     let mut entry = "main".to_string();
     let mut trace_out: Option<String> = None;
+    let mut otel_out: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -225,6 +228,10 @@ fn cmd_run(args: &[String]) -> i32 {
             }
             "--trace" if i + 1 < args.len() => {
                 trace_out = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--otel" if i + 1 < args.len() => {
+                otel_out = Some(args[i + 1].clone());
                 i += 2;
             }
             other => {
@@ -256,12 +263,23 @@ fn cmd_run(args: &[String]) -> i32 {
                 }
                 println!("Trace saved to {tpath}");
             }
+            if let Some(opath) = otel_out {
+                let otel = vm.engine.export_otel_json(file);
+                if let Err(e) = fs::write(&opath, otel) {
+                    eprintln!("failed to write OTLP spans to {opath}: {e}");
+                    return 1;
+                }
+                println!("OTLP spans saved to {opath}");
+            }
             0
         }
         Err(e) => {
             eprintln!("ERR  {e}");
             if let Some(tpath) = trace_out {
                 let _ = fs::write(&tpath, vm.engine.export_trace_json());
+            }
+            if let Some(opath) = otel_out {
+                let _ = fs::write(&opath, vm.engine.export_otel_json(file));
             }
             1
         }
@@ -314,6 +332,56 @@ fn cmd_test(args: &[String]) -> i32 {
         start.elapsed().as_secs_f64() * 1000.0
     );
     if failed > 0 { 1 } else { 0 }
+}
+
+fn cmd_eval(args: &[String]) -> i32 {
+    let target = args.first().map(Path::new).unwrap_or_else(|| Path::new("."));
+    let files = match collect_kor_files(target) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let mut cases = 0usize;
+    let mut passed = 0usize;
+    for f in &files {
+        let module = match compile_file(f) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("EVAL COMPILE FAIL {}:\n{e}", f.display());
+                return 1;
+            }
+        };
+        let mut vm = Vm::new(module.clone());
+        if !module.tests.is_empty() {
+            for (name, res) in vm.run_tests() {
+                cases += 1;
+                match res {
+                    Ok(()) => {
+                        passed += 1;
+                        println!("EVAL PASS {}::{name}", f.display());
+                    }
+                    Err(e) => {
+                        println!("EVAL FAIL {}::{name}: {e}", f.display());
+                    }
+                }
+            }
+        } else if module.functions.iter().any(|fn_def| fn_def.name == "main") {
+            cases += 1;
+            match vm.run_function("main", Vec::new()) {
+                Ok(_) => {
+                    passed += 1;
+                    println!("EVAL PASS {}::main", f.display());
+                }
+                Err(e) => println!("EVAL FAIL {}::main: {e}", f.display()),
+            }
+        }
+        println!("METRICS {} -> {}", f.display(), vm.engine.metrics_summary_json());
+    }
+    let score = if cases == 0 { 100 } else { (passed * 100) / cases };
+    println!("Eval Score: {passed}/{cases} ({score}%)");
+    if passed == cases { 0 } else { 1 }
 }
 
 fn cmd_disasm(args: &[String]) -> i32 {

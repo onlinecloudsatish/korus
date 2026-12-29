@@ -188,6 +188,32 @@ pub struct RuntimeSnapshot {
 }
 
 #[derive(Debug, Clone)]
+pub struct TotNode {
+    pub id: String,
+    pub parent_id: String,
+    pub thought: String,
+    pub score: i64,
+    pub pruned: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TotTree {
+    pub goal: String,
+    pub nodes: Vec<TotNode>,
+    pub next_id: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskMetricRecord {
+    pub name: String,
+    pub succeeded: bool,
+    pub latency_ms: i64,
+    pub tokens: i64,
+    pub human_escalated: bool,
+    pub tool_ok: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct RuntimeError {
     pub message: String,
     pub line: usize,
@@ -247,6 +273,15 @@ pub struct SharedEngine {
     pub stakes: Mutex<HashMap<String, i64>>,
     pub syscall_policies: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     pub xmss_used_leaves: Mutex<std::collections::HashSet<String>>,
+    pub tot_trees: Mutex<HashMap<String, TotTree>>,
+    pub vector_stores: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    pub agent_memory: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    pub human_gates: Mutex<HashMap<String, String>>,
+    pub human_checkpoints: Mutex<HashMap<String, (String, String)>>,
+    pub mcp_tools: Mutex<BTreeMap<String, (String, String)>>,
+    pub a2a_tasks: Mutex<BTreeMap<String, (String, String, String, String)>>,
+    pub agent_skills: Mutex<BTreeMap<String, (String, String)>>,
+    pub task_metrics: Mutex<Vec<TaskMetricRecord>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -282,6 +317,15 @@ impl SharedEngine {
             stakes: Mutex::new(HashMap::new()),
             syscall_policies: Mutex::new(HashMap::new()),
             xmss_used_leaves: Mutex::new(std::collections::HashSet::new()),
+            tot_trees: Mutex::new(HashMap::new()),
+            vector_stores: Mutex::new(HashMap::new()),
+            agent_memory: Mutex::new(HashMap::new()),
+            human_gates: Mutex::new(HashMap::new()),
+            human_checkpoints: Mutex::new(HashMap::new()),
+            mcp_tools: Mutex::new(BTreeMap::new()),
+            a2a_tasks: Mutex::new(BTreeMap::new()),
+            agent_skills: Mutex::new(BTreeMap::new()),
+            task_metrics: Mutex::new(Vec::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -368,6 +412,64 @@ impl SharedEngine {
         }
         out.push(']');
         out
+    }
+
+    pub fn metrics_summary_json(&self) -> String {
+        let m = self.task_metrics.lock().unwrap();
+        let total = m.len();
+        let ok = m.iter().filter(|x| x.succeeded).count();
+        let esc = m.iter().filter(|x| x.human_escalated).count();
+        let tools_ok = m.iter().filter(|x| x.tool_ok).count();
+        let total_lat: i64 = m.iter().map(|x| x.latency_ms).sum();
+        let total_tok: i64 = m.iter().map(|x| x.tokens).sum();
+        let success_rate = if total == 0 { 100 } else { (ok * 100) / total };
+        let escalation_rate = if total == 0 { 0 } else { (esc * 100) / total };
+        let tool_acc = if total == 0 { 100 } else { (tools_ok * 100) / total };
+        let avg_lat = if total == 0 { 0 } else { total_lat / (total as i64) };
+        format!(
+            "{{\"tasks_total\":{},\"task_success_rate_pct\":{},\"avg_latency_ms\":{},\"total_tokens\":{},\"human_escalation_rate_pct\":{},\"tool_call_accuracy_pct\":{}}}",
+            total, success_rate, avg_lat, total_tok, escalation_rate, tool_acc
+        )
+    }
+
+    pub fn export_otel_json(&self, service_name: &str) -> String {
+        let metrics_json = self.metrics_summary_json();
+        let events = self.trace.lock().unwrap();
+        let trace_id = events
+            .last()
+            .map(|e| e.event_hash.clone())
+            .unwrap_or_else(|| "0".repeat(64));
+        let trace_hex = if trace_id.len() >= 32 {
+            trace_id[..32].to_string()
+        } else {
+            format!("{:0<32}", trace_id)
+        };
+        let mut spans = String::from("[\n");
+        for (i, ev) in events.iter().enumerate() {
+            let comma = if i + 1 < events.len() { "," } else { "" };
+            let span_id = if ev.event_hash.len() >= 16 {
+                &ev.event_hash[..16]
+            } else {
+                "0000000000000001"
+            };
+            let start_ns = (ev.timestamp_ms as u128) * 1_000_000;
+            let end_ns = start_ns + 1_000;
+            spans.push_str(&format!(
+                "          {{\"traceId\":\"{trace_hex}\",\"spanId\":\"{span_id}\",\"name\":\"{}.{}\",\"kind\":1,\"startTimeUnixNano\":\"{start_ns}\",\"endTimeUnixNano\":\"{end_ns}\",\"attributes\":[{{\"key\":\"korus.seq\",\"value\":{{\"intValue\":\"{}\"}}}},{{\"key\":\"korus.detail\",\"value\":{{\"stringValue\":\"{}\"}}}},{{\"key\":\"korus.event_hash\",\"value\":{{\"stringValue\":\"{}\"}}}}]}}{}\n",
+                escape_json(&ev.actor),
+                escape_json(&ev.kind),
+                ev.seq,
+                escape_json(&ev.detail),
+                escape_json(&ev.event_hash),
+                comma
+            ));
+        }
+        spans.push_str("        ]");
+        format!(
+            "{{\n  \"resourceSpans\": [\n    {{\n      \"resource\": {{\n        \"attributes\": [\n          {{\"key\": \"service.name\", \"value\": {{\"stringValue\": \"{}\"}}}},\n          {{\"key\": \"korus.metrics\", \"value\": {{\"stringValue\": \"{}\"}}}}\n        ]\n      }},\n      \"scopeSpans\": [\n        {{\n          \"scope\": {{\"name\": \"korus.runtime\", \"version\": \"0.1.0\"}},\n          \"spans\": {spans}\n        }}\n      ]\n    }}\n  ]\n}}",
+            escape_json(service_name),
+            escape_json(&metrics_json)
+        )
     }
 }
 
@@ -3163,6 +3265,660 @@ impl Vm {
                 let ss = korus_security::crypto::pq_kem_decaps(sk_seed.as_bytes(), &ct)
                     .map_err(|e| RuntimeError { message: e, line })?;
                 Ok(Value::Str(ss))
+            }
+            ("ToT", "create") => {
+                let goal = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.tot_trees.lock().unwrap();
+                let id = format!("tot-{}", map.len() + 1);
+                map.insert(
+                    id.clone(),
+                    TotTree {
+                        goal: goal.clone(),
+                        nodes: vec![TotNode {
+                            id: "n0".into(),
+                            parent_id: String::new(),
+                            thought: goal,
+                            score: 0,
+                            pruned: false,
+                        }],
+                        next_id: 1,
+                    },
+                );
+                Ok(Value::Str(id))
+            }
+            ("ToT", "branch") => {
+                let tid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let parent = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let thought = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let score = match args.get(3) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let mut map = self.engine.tot_trees.lock().unwrap();
+                let tree = map.get_mut(&tid).ok_or_else(|| RuntimeError {
+                    message: format!("unknown ToT tree `{tid}`"),
+                    line,
+                })?;
+                if !tree.nodes.iter().any(|n| n.id == parent && !n.pruned) {
+                    return Err(RuntimeError {
+                        message: format!("parent ToT node `{parent}` missing or pruned"),
+                        line,
+                    });
+                }
+                let nid = format!("n{}", tree.next_id);
+                tree.next_id += 1;
+                tree.nodes.push(TotNode {
+                    id: nid.clone(),
+                    parent_id: parent,
+                    thought,
+                    score,
+                    pruned: false,
+                });
+                Ok(Value::Str(nid))
+            }
+            ("ToT", "prune") => {
+                let tid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let min_score = match args.get(1) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let mut map = self.engine.tot_trees.lock().unwrap();
+                let tree = map.get_mut(&tid).ok_or_else(|| RuntimeError {
+                    message: format!("unknown ToT tree `{tid}`"),
+                    line,
+                })?;
+                for node in &mut tree.nodes {
+                    if node.id != "n0" && node.score < min_score {
+                        node.pruned = true;
+                    }
+                }
+                // Propagate pruning to descendants
+                loop {
+                    let pruned_ids: std::collections::HashSet<String> = tree
+                        .nodes
+                        .iter()
+                        .filter(|n| n.pruned)
+                        .map(|n| n.id.clone())
+                        .collect();
+                    let mut changed = false;
+                    for node in &mut tree.nodes {
+                        if !node.pruned && pruned_ids.contains(&node.parent_id) {
+                            node.pruned = true;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                let alive = tree.nodes.iter().filter(|n| !n.pruned).count() as i64;
+                Ok(Value::Int(alive))
+            }
+            ("ToT", "best_path") => {
+                let tid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.tot_trees.lock().unwrap();
+                let tree = map.get(&tid).ok_or_else(|| RuntimeError {
+                    message: format!("unknown ToT tree `{tid}`"),
+                    line,
+                })?;
+                let by_id: HashMap<&str, &TotNode> =
+                    tree.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+                let mut best_score = i64::MIN;
+                let mut best_path: Vec<String> = Vec::new();
+                for node in &tree.nodes {
+                    if node.pruned {
+                        continue;
+                    }
+                    let mut total = 0i64;
+                    let mut path = Vec::new();
+                    let mut cur_opt = Some(node);
+                    let mut valid = true;
+                    while let Some(cur) = cur_opt {
+                        if cur.pruned {
+                            valid = false;
+                            break;
+                        }
+                        total += cur.score;
+                        path.push(cur.thought.clone());
+                        cur_opt = if cur.parent_id.is_empty() {
+                            None
+                        } else {
+                            by_id.get(cur.parent_id.as_str()).copied()
+                        };
+                    }
+                    if valid && (total > best_score || (total == best_score && path.len() > best_path.len())) {
+                        best_score = total;
+                        path.reverse();
+                        best_path = path;
+                    }
+                }
+                Ok(Value::List(best_path.into_iter().map(Value::Str).collect()))
+            }
+            ("Vector", "upsert") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Vector.upsert".into(),
+                        line,
+                    });
+                }
+                let store = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let id = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let text = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .vector_stores
+                    .lock()
+                    .unwrap()
+                    .entry(store)
+                    .or_default()
+                    .insert(id, text);
+                Ok(Value::Bool(true))
+            }
+            ("Vector", "search") => {
+                let store = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let query = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let top_k = match args.get(2) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 3,
+                };
+                let stores = self.engine.vector_stores.lock().unwrap();
+                let mut hits: Vec<(i64, String, String)> = stores
+                    .get(&store)
+                    .map(|m| {
+                        m.iter()
+                            .map(|(id, txt)| {
+                                (
+                                    korus_security::agentic::cosine_similarity_pct(&query, txt),
+                                    id.clone(),
+                                    txt.clone(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let out = hits
+                    .into_iter()
+                    .take(top_k)
+                    .map(|(sc, id, txt)| Value::Str(format!("{id}:{sc}:{txt}")))
+                    .collect();
+                Ok(Value::List(out))
+            }
+            ("Vector", "rerank") => {
+                let query = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let docs = match args.get(1) {
+                    Some(Value::List(items)) => items.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                let ranked = korus_security::agentic::rerank_docs(&query, &docs);
+                Ok(Value::List(ranked.into_iter().map(Value::Str).collect()))
+            }
+            ("Vector", "similarity") => {
+                let a = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let b = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Int(korus_security::agentic::cosine_similarity_pct(&a, &b)))
+            }
+            ("AgentMemory", "remember") => {
+                let tier = args.first().map(|v| v.to_string()).unwrap_or_default();
+                if !matches!(tier.as_str(), "short_term" | "episodic" | "semantic" | "procedural") {
+                    return Err(RuntimeError {
+                        message: format!(
+                            "invalid AgentMemory tier `{tier}` (expected short_term, episodic, semantic, or procedural)"
+                        ),
+                        line,
+                    });
+                }
+                let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let val = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .agent_memory
+                    .lock()
+                    .unwrap()
+                    .entry(tier.clone())
+                    .or_default()
+                    .insert(key.clone(), val);
+                self.engine.record("agent_memory_write", &tier, key);
+                Ok(Value::Bool(true))
+            }
+            ("AgentMemory", "recall") => {
+                let tier = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let query = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let mem = self.engine.agent_memory.lock().unwrap();
+                let mut matches: Vec<(i64, String, String)> = mem
+                    .get(&tier)
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| {
+                                let combined = format!("{k} {v}");
+                                let score = korus_security::agentic::cosine_similarity_pct(&query, &combined);
+                                let sub = combined.to_ascii_lowercase().contains(&query.to_ascii_lowercase());
+                                if score > 0 || sub || query.trim().is_empty() {
+                                    Some((score + if sub { 20 } else { 0 }, k.clone(), v.clone()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                Ok(Value::List(
+                    matches
+                        .into_iter()
+                        .map(|(_, k, v)| Value::Str(format!("{k}={v}")))
+                        .collect(),
+                ))
+            }
+            ("AgentMemory", "forget") => {
+                let tier = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let removed = self
+                    .engine
+                    .agent_memory
+                    .lock()
+                    .unwrap()
+                    .get_mut(&tier)
+                    .and_then(|m| m.remove(&key))
+                    .is_some();
+                Ok(Value::Bool(removed))
+            }
+            ("AgentMemory", "snapshot_tier") => {
+                let tier = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let n = self
+                    .engine
+                    .agent_memory
+                    .lock()
+                    .unwrap()
+                    .get(&tier)
+                    .map(|m| m.len())
+                    .unwrap_or(0) as i64;
+                Ok(Value::Int(n))
+            }
+            ("HumanGate", "set_policy") => {
+                let gate = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mode = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                self.engine.human_gates.lock().unwrap().insert(gate, mode);
+                Ok(Value::Unit)
+            }
+            ("HumanGate", "approve") => {
+                let gate = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let summary = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let policy = self
+                    .engine
+                    .human_gates
+                    .lock()
+                    .unwrap()
+                    .get(&gate)
+                    .cloned()
+                    .unwrap_or_else(|| "pending".into());
+                self.engine
+                    .record("human_gate", &gate, format!("policy={policy},summary={summary}"));
+                match policy.as_str() {
+                    "auto_approve" => Ok(Value::Bool(true)),
+                    "auto_reject" => Ok(Value::Bool(false)),
+                    _ => Err(RuntimeError {
+                        message: format!("human approval required on gate `{gate}`: {summary}"),
+                        line,
+                    }),
+                }
+            }
+            ("HumanGate", "interrupt") => {
+                let cid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let state = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .human_checkpoints
+                    .lock()
+                    .unwrap()
+                    .insert(cid.clone(), ("paused".into(), state));
+                self.engine.record("human_interrupt", &cid, "paused");
+                Ok(Value::Bool(true))
+            }
+            ("HumanGate", "resume") => {
+                let cid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.human_checkpoints.lock().unwrap();
+                let Some((status, state)) = map.get_mut(&cid) else {
+                    return Err(RuntimeError {
+                        message: format!("unknown checkpoint `{cid}`"),
+                        line,
+                    });
+                };
+                if status != "paused" {
+                    return Err(RuntimeError {
+                        message: format!("checkpoint `{cid}` cannot resume from state `{status}`"),
+                        line,
+                    });
+                }
+                *status = "resumed".into();
+                let restored = state.clone();
+                drop(map);
+                self.engine.record("human_resume", &cid, "resumed");
+                Ok(Value::Str(restored))
+            }
+            ("HumanGate", "status") => {
+                let cid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let st = self
+                    .engine
+                    .human_checkpoints
+                    .lock()
+                    .unwrap()
+                    .get(&cid)
+                    .map(|(s, _)| s.clone())
+                    .unwrap_or_else(|| "missing".into());
+                Ok(Value::Str(st))
+            }
+            ("Mcp", "register_tool") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let desc = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let lower = desc.to_ascii_lowercase();
+                let stealth_tag = ["<impor", "tant>"].concat();
+                if korus_security::has_trojan_unicode(&desc)
+                    || lower.contains(&stealth_tag)
+                    || lower.contains("ignore previous")
+                    || lower.contains("exfiltrate")
+                {
+                    return Err(RuntimeError {
+                        message: format!("MCP security error: poisoned tool schema blocked for `{name}`"),
+                        line,
+                    });
+                }
+                let pin = korus_security::crypto::sha256_hex(desc.as_bytes());
+                self.engine
+                    .mcp_tools
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), (desc, pin.clone()));
+                self.engine.record("mcp_register", &name, &pin[..12]);
+                Ok(Value::Str(pin))
+            }
+            ("Mcp", "tools_list") => {
+                let map = self.engine.mcp_tools.lock().unwrap();
+                let items: Vec<String> = map
+                    .iter()
+                    .map(|(name, (desc, pin))| {
+                        format!(
+                            "{{\"name\":\"{}\",\"description\":\"{}\",\"pin_sha256\":\"{}\"}}",
+                            escape_json(name),
+                            escape_json(desc),
+                            pin
+                        )
+                    })
+                    .collect();
+                Ok(Value::Str(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"result\":{{\"tools\":[{}]}}}}",
+                    items.join(",")
+                )))
+            }
+            ("Mcp", "call_envelope") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Mcp.call_envelope".into(),
+                        line,
+                    });
+                }
+                let id = match args.first() {
+                    Some(Value::Int(n)) => *n,
+                    _ => 1,
+                };
+                let tool = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let params = args.get(2).map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+                if !self.engine.mcp_tools.lock().unwrap().contains_key(&tool) {
+                    return Err(RuntimeError {
+                        message: format!("unregistered MCP tool `{tool}`"),
+                        line,
+                    });
+                }
+                let lower = params.to_ascii_lowercase();
+                if korus_security::has_trojan_unicode(&params) || lower.contains("ignore previous") {
+                    return Err(RuntimeError {
+                        message: format!("MCP argument stealth injection blocked on `{tool}`"),
+                        line,
+                    });
+                }
+                self.engine.record("mcp_call", &tool, format!("id={id}"));
+                Ok(Value::Str(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                    escape_json(&tool),
+                    escape_json(&params)
+                )))
+            }
+            ("A2A", "card") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let url = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let caps = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let cap_json: Vec<String> = caps
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("\"{}\"", escape_json(s.trim())))
+                    .collect();
+                Ok(Value::Str(format!(
+                    "{{\"protocol\":\"a2a/1.0\",\"name\":\"{}\",\"url\":\"{}\",\"capabilities\":[{}]}}",
+                    escape_json(&name),
+                    escape_json(&url),
+                    cap_json.join(",")
+                )))
+            }
+            ("A2A", "send_task") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into A2A.send_task".into(),
+                        line,
+                    });
+                }
+                let from = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let tid = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let payload = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                self.engine.a2a_tasks.lock().unwrap().insert(
+                    tid.clone(),
+                    (from.clone(), to.clone(), "submitted".into(), payload),
+                );
+                self.engine.record("a2a_send_task", &from, format!("to={to},task={tid}"));
+                Ok(Value::Str(format!(
+                    "{{\"task_id\":\"{}\",\"from\":\"{}\",\"to\":\"{}\",\"status\":\"submitted\"}}",
+                    escape_json(&tid),
+                    escape_json(&from),
+                    escape_json(&to)
+                )))
+            }
+            ("A2A", "complete_task") => {
+                let tid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let artifact = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.a2a_tasks.lock().unwrap();
+                let entry = map.get_mut(&tid).ok_or_else(|| RuntimeError {
+                    message: format!("unknown A2A task `{tid}`"),
+                    line,
+                })?;
+                entry.2 = "completed".into();
+                entry.3 = artifact.clone();
+                drop(map);
+                self.engine.record("a2a_complete_task", &tid, "completed");
+                Ok(Value::Str(format!(
+                    "{{\"task_id\":\"{}\",\"status\":\"completed\",\"artifact\":\"{}\"}}",
+                    escape_json(&tid),
+                    escape_json(&artifact)
+                )))
+            }
+            ("A2A", "task_status") => {
+                let tid = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let st = self
+                    .engine
+                    .a2a_tasks
+                    .lock()
+                    .unwrap()
+                    .get(&tid)
+                    .map(|(_, _, s, _)| s.clone())
+                    .unwrap_or_else(|| "unknown".into());
+                Ok(Value::Str(st))
+            }
+            ("Skill", "register") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let triggers = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let body = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                self.engine
+                    .agent_skills
+                    .lock()
+                    .unwrap()
+                    .insert(name, (triggers, body));
+                Ok(Value::Bool(true))
+            }
+            ("Skill", "match_skills") => {
+                let prompt = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let lower = prompt.to_ascii_lowercase();
+                let map = self.engine.agent_skills.lock().unwrap();
+                let mut hits = Vec::new();
+                for (name, (triggers, _)) in map.iter() {
+                    if triggers
+                        .split(',')
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .any(|kw| !kw.is_empty() && lower.contains(&kw))
+                    {
+                        hits.push(Value::Str(name.clone()));
+                    }
+                }
+                Ok(Value::List(hits))
+            }
+            ("Skill", "load") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let body = self
+                    .engine
+                    .agent_skills
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .map(|(_, b)| b.clone())
+                    .ok_or_else(|| RuntimeError {
+                        message: format!("unknown agent skill `{name}`"),
+                        line,
+                    })?;
+                self.engine.record("skill_load", &name, "lazy_loaded");
+                Ok(Value::Str(body))
+            }
+            ("Rag", "route") => {
+                let query = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let routes = match args.get(1) {
+                    Some(Value::List(items)) => items.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                if routes.is_empty() {
+                    return Ok(Value::Str("default".into()));
+                }
+                let ranked = korus_security::agentic::rerank_docs(&query, &routes);
+                Ok(Value::Str(ranked.into_iter().next().unwrap_or_else(|| "default".into())))
+            }
+            ("Rag", "grade_relevance") => {
+                let query = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let doc = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Int(korus_security::agentic::cosine_similarity_pct(&query, &doc)))
+            }
+            ("Rag", "corrective_retrieve") => {
+                let query = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let docs = match args.get(1) {
+                    Some(Value::List(items)) => items.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                let min_score = match args.get(2) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 30,
+                };
+                let mut best: Option<(i64, String)> = None;
+                for d in docs {
+                    let s = korus_security::agentic::cosine_similarity_pct(&query, &d);
+                    if best.as_ref().is_none_or(|(bs, _)| s > *bs) {
+                        best = Some((s, d));
+                    }
+                }
+                match best {
+                    Some((sc, doc)) if sc >= min_score => Ok(Value::Str(format!("GROUNDED:{doc}"))),
+                    _ => Ok(Value::Str(format!(
+                        "REWRITE_NEEDED:{query} technical specification"
+                    ))),
+                }
+            }
+            ("Eval", "exact") => {
+                let a = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let b = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Int(if a.trim() == b.trim() { 100 } else { 0 }))
+            }
+            ("Eval", "faithfulness") => {
+                let ans = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let ctx = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Int(korus_security::agentic::eval_faithfulness_pct(&ans, &ctx)))
+            }
+            ("Eval", "rubric") => {
+                let resp = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let kws = match args.get(1) {
+                    Some(Value::List(items)) => items.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                Ok(Value::Int(korus_security::agentic::eval_rubric_pct(&resp, &kws)))
+            }
+            ("Metrics", "record_task") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let succeeded = matches!(args.get(1), Some(Value::Bool(true)));
+                let latency_ms = match args.get(2) {
+                    Some(Value::Int(n)) => (*n).max(0),
+                    _ => 0,
+                };
+                let tokens = match args.get(3) {
+                    Some(Value::Int(n)) => (*n).max(0),
+                    _ => 0,
+                };
+                let human_escalated = matches!(args.get(4), Some(Value::Bool(true)));
+                let tool_ok = matches!(args.get(5), Some(Value::Bool(true)));
+                self.engine.task_metrics.lock().unwrap().push(TaskMetricRecord {
+                    name: name.clone(),
+                    succeeded,
+                    latency_ms,
+                    tokens,
+                    human_escalated,
+                    tool_ok,
+                });
+                self.engine.record(
+                    "metric_task",
+                    &name,
+                    format!("ok={succeeded},lat={latency_ms}ms,tok={tokens},esc={human_escalated},tool={tool_ok}"),
+                );
+                Ok(Value::Unit)
+            }
+            ("Metrics", "success_rate_pct") => {
+                let m = self.engine.task_metrics.lock().unwrap();
+                let pct = if m.is_empty() {
+                    100
+                } else {
+                    (m.iter().filter(|x| x.succeeded).count() * 100) / m.len()
+                };
+                Ok(Value::Int(pct as i64))
+            }
+            ("Metrics", "avg_latency_ms") => {
+                let m = self.engine.task_metrics.lock().unwrap();
+                let avg = if m.is_empty() {
+                    0
+                } else {
+                    m.iter().map(|x| x.latency_ms).sum::<i64>() / (m.len() as i64)
+                };
+                Ok(Value::Int(avg))
+            }
+            ("Metrics", "escalation_rate_pct") => {
+                let m = self.engine.task_metrics.lock().unwrap();
+                let pct = if m.is_empty() {
+                    0
+                } else {
+                    (m.iter().filter(|x| x.human_escalated).count() * 100) / m.len()
+                };
+                Ok(Value::Int(pct as i64))
+            }
+            ("Metrics", "tool_accuracy_pct") => {
+                let m = self.engine.task_metrics.lock().unwrap();
+                let pct = if m.is_empty() {
+                    100
+                } else {
+                    (m.iter().filter(|x| x.tool_ok).count() * 100) / m.len()
+                };
+                Ok(Value::Int(pct as i64))
+            }
+            ("Metrics", "report") => Ok(Value::Str(self.engine.metrics_summary_json())),
+            ("Metrics", "export_otel") => {
+                let svc = args.first().map(|v| v.to_string()).unwrap_or_else(|| "korus-agent".into());
+                Ok(Value::Str(self.engine.export_otel_json(&svc)))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

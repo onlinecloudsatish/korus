@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=503")
+    assert contains(audit, "implemented=510")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=503")
+    assert contains(audit, "implemented=510")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -252,4 +252,57 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let ss_bob = PqKem.decapsulate(kem_seed, kem_ct)
     assert len(ss_alice) == 64
     assert Crypto.constant_time_eq(ss_alice, ss_bob)
+
+    let tid = ToT.create("deploy safely")
+    let b1 = ToT.branch(tid, "n0", "skip tests", 10)
+    let b2 = ToT.branch(tid, "n0", "run audit first", 90)
+    let _ = ToT.branch(tid, b2, "verify pqc", 95)
+    assert ToT.prune(tid, 50) == 3
+    let best = ToT.best_path(tid)
+    assert len(best) == 3
+
+    assert Vector.upsert("docs", "d1", "post-quantum ring-lwe kem security")
+    assert Vector.upsert("docs", "d2", "strawberry pancake recipe")
+    let hits = Vector.search("docs", "ring-lwe post-quantum", 1)
+    assert contains(hits[0], "d1:")
+    assert Vector.similarity("agent orchestration", "agent orchestration") == 100
+
+    assert AgentMemory.remember("episodic", "deploy-1", "passed strict audit")
+    assert AgentMemory.remember("procedural", "rule-1", "always sanitize paths")
+    assert AgentMemory.snapshot_tier("episodic") == 1
+    assert len(AgentMemory.recall("procedural", "sanitize")) == 1
+
+    HumanGate.set_policy("prod_deploy", "auto_approve")
+    assert HumanGate.approve("prod_deploy", "release v0.1")
+    assert HumanGate.interrupt("cp-1", "step=2")
+    assert HumanGate.status("cp-1") == "paused"
+    assert HumanGate.resume("cp-1") == "step=2"
+    assert HumanGate.status("cp-1") == "resumed"
+
+    let pin = Mcp.register_tool("scan_repo", "Read-only static analyzer")
+    assert len(pin) == 64
+    assert contains(Mcp.tools_list(), "scan_repo")
+    assert contains(Mcp.call_envelope(1, "scan_repo", "target=examples"), "tools/call")
+
+    assert contains(A2A.card("Auditor", "https://korus.dev/a2a", "audit,pqc"), "a2a/1.0")
+    assert contains(A2A.send_task("Planner", "Auditor", "t-1", "audit"), "submitted")
+    assert contains(A2A.complete_task("t-1", "clean"), "completed")
+    assert A2A.task_status("t-1") == "completed"
+
+    assert Skill.register("pqc_check", "quantum,lattice", "Run PqMerkle and PqKem checks")
+    assert len(Skill.match_skills("audit lattice security")) == 1
+    assert contains(Skill.load("pqc_check"), "PqKem")
+
+    assert Rag.route("lattice cryptography query", ["cooking guide", "lattice cryptography"]) == "lattice cryptography"
+    assert contains(Rag.corrective_retrieve("lattice cryptography", ["post-quantum lattice kem"], 20), "GROUNDED:")
+    assert contains(Rag.corrective_retrieve("lattice cryptography", ["bananas and apples"], 70), "REWRITE_NEEDED:")
+
+    assert Eval.exact("ok", "ok") == 100
+    assert Eval.faithfulness("Korus uses lattice KEM", "Korus uses lattice KEM in Rust") == 100
+    assert Eval.rubric("Audit clean and grounded", ["audit", "grounded"]) == 100
+
+    Metrics.record_task("agent-step-1", true, 42, 120, false, true)
+    assert Metrics.success_rate_pct() == 100
+    assert Metrics.avg_latency_ms() == 42
+    assert contains(Metrics.export_otel("korus-suite"), "resourceSpans")
 }

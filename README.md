@@ -43,9 +43,12 @@ cd my-agent
 korus check src/main.kor
 korus test src/main.kor
 
-# Run an example multi-agent swarm with SHA-256 causal trace output
-korus run examples/code_review_swarm.kor --trace /tmp/trace.json
+# Run an example multi-agent swarm with SHA-256 causal trace & OpenTelemetry OTLP span export
+korus run examples/code_review_swarm.kor --trace /tmp/trace.json --otel /tmp/otel.json
 korus trace-view /tmp/trace.json
+
+# Evaluate workflows and report Key Success Metrics (success rate, latency, escalation, tool accuracy)
+korus eval examples/
 
 # Compile a .kor workflow ahead-of-time to a native C99 binary
 korus compile examples/inventions_showcase.kor --out ./korus_app
@@ -75,11 +78,17 @@ korus languages
 
 1. **First-Class Multi-Agent Syntax (`agent`, `workflow`, `protocol`, `spawn`, `ask`, `tell`, `parallel`, `race`, `consensus`, `retry`)**
    Enforces turn/token budgets (`max_turns`, `max_tokens`), capability effects (`needs` / `provide`), refinement types (`where`), and protocol FSM transitions at compile time and runtime.
-2. **Compile-Time Zero-Leak Information Flow (`Secret<T>`, `Tainted<T>`)**
-   Prevents secrets from reaching logs or LLM prompts and blocks unsanitized tainted data from SQL, OS command, path, and URL sinks.
-3. **80-Language Polyglot Cross-OS Loophole Scanner (`korus audit`)**
+2. **Complete Agentic AI Harness (`ToT`, `Vector`, `AgentMemory`, `HumanGate`, `Mcp`, `A2A`, `Skill`, `Rag`, `Eval`, `Metrics`)**
+   * **Architectures & Search:** Tree of Thoughts (`ToT` branch/prune/best_path), Plan-and-Execute (`Dag`), ReAct, Reflexion, Supervisor, Hierarchical, Swarm/Handoffs, and Group Chat (`Blackboard`).
+   * **4-Tier Memory & Pure-Rust Vector Store:** Short-Term, Episodic, Semantic, and Procedural memory (`AgentMemory`) + embedded 64-dim trigram/BM25 `Vector` search & reranking.
+   * **Human-in-the-Loop (`HumanGate`):** Explicit approval gates plus persisted `interrupt` / `resume` state checkpoints.
+   * **Native Protocols & Skills:** Security-pinned JSON-RPC 2.0 `Mcp` envelopes, `A2A` AgentCard & task handoffs, and on-demand lazy `Skill` loading.
+   * **Agentic RAG & LLMOps:** `Rag` query routing + Corrective RAG fallback, `Eval` faithfulness/rubric scoring, `Metrics` KPIs (task success rate, latency/tokens, escalation rate, tool accuracy), `korus eval`, and OpenTelemetry `--otel` span export.
+3. **Compile-Time Zero-Leak Information Flow (`Secret<T>`, `Tainted<T>`)**
+   Prevents secrets from reaching logs, LLM prompts, vectors, or MCP/A2A envelopes and blocks unsanitized tainted data from SQL, OS command, path, and URL sinks.
+4. **80-Language Polyglot Cross-OS Loophole Scanner (`korus audit`)**
    Scans 80 languages (Rust, Python, JS/TS, Go, Java, C/C++, C#, PHP, Ruby, Swift, Kotlin, COBOL, ABAP, Apex, Solidity, Vyper, Cairo, Rego, Terraform, Docker, Kubernetes, PowerShell, Bash, etc.) with 290 CWE rules, multi-line taint dataflow (`KOR-DF-001..006`), and SARIF 2.1.0 / Markdown / JSON proof exports.
-4. **Post-Quantum Cryptography Suite (`PqMerkle`, `PqKem`, `PqSig`, `korus pq-audit`)**
+5. **Post-Quantum Cryptography Suite (`PqMerkle`, `PqKem`, `PqSig`, `korus pq-audit`)**
    * `PqMerkle` — Stateful multi-time 16-leaf XMSS-WOTS-SHA256 Merkle signatures with runtime leaf-reuse blocking.
    * `PqKem` — Pure-Rust Ring-LWE lattice Key Encapsulation Mechanism over $\mathbb{Z}_{3329}[x]/(x^{256}+1)$.
    * `PqSig`, `Crypto` (SHA-256, HMAC-SHA256, HKDF-SHA256, Merkle root), `Aead`, `Vault`, `ZkProof`, `Totp`, and `korus pq-audit`.

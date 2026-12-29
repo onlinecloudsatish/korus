@@ -266,11 +266,16 @@ pub fn audit_path(path: &Path, target_os: &[TargetOs]) -> Result<AuditReport, St
     files.sort();
 
     let mut findings = Vec::new();
+    let mut loaded_files: Vec<(String, String)> = Vec::new();
     for file in &files {
         let Ok(content) = fs::read_to_string(file) else {
             continue;
         };
         analyze_file(file, &content, target_os, &mut findings);
+        loaded_files.push((file.display().to_string(), content));
+    }
+    if loaded_files.len() > 1 {
+        dataflow::analyze_cross_file_taint(&loaded_files, target_os, &mut findings);
     }
 
     findings.sort_by(|a, b| {

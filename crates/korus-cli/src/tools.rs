@@ -16,8 +16,11 @@ struct CGenCtx {
     aliases: BTreeMap<String, String>,
     structs: BTreeSet<String>,
     str_vars: BTreeSet<String>,
+    list_vars: BTreeSet<String>,
     uses_sha256: bool,
     uses_guard: bool,
+    uses_str_cat: bool,
+    uses_list: bool,
 }
 
 impl CGenCtx {
@@ -40,6 +43,9 @@ impl CGenCtx {
         match &e.kind {
             ExprKind::Str(_) | ExprKind::InterpStr(_) => true,
             ExprKind::Ident(n) => self.str_vars.contains(n),
+            ExprKind::Binary { op: BinOp::Add, left, right } => {
+                self.is_str_expr(left) || self.is_str_expr(right)
+            }
             ExprKind::Call { callee, .. } => {
                 if let ExprKind::Field { object, field } = &callee.kind {
                     if let ExprKind::Ident(m) = &object.kind {
@@ -92,6 +98,16 @@ fn lower_expr_to_c(e: &Expr, ctx: &mut CGenCtx) -> Result<String, String> {
             let obj = lower_expr_to_c(object, ctx)?;
             Ok(format!("({obj}).{field}"))
         }
+        ExprKind::Index { object, index } => {
+            if let ExprKind::Ident(lname) = &object.kind {
+                if ctx.list_vars.contains(lname) {
+                    ctx.uses_list = true;
+                    let idx_c = lower_expr_to_c(index, ctx)?;
+                    return Ok(format!("{lname}[korus_idx_check(({idx_c}), {lname}_len)]"));
+                }
+            }
+            Err("C99 indexing only supports local List identifiers".into())
+        }
         ExprKind::Unary { op, expr } => {
             let inner = lower_expr_to_c(expr, ctx)?;
             match op {
@@ -100,10 +116,14 @@ fn lower_expr_to_c(e: &Expr, ctx: &mut CGenCtx) -> Result<String, String> {
             }
         }
         ExprKind::Binary { op, left, right } => {
-            let str_cmp = ctx.is_str_expr(left) || ctx.is_str_expr(right);
+            let is_str = ctx.is_str_expr(left) || ctx.is_str_expr(right);
             let l = lower_expr_to_c(left, ctx)?;
             let r = lower_expr_to_c(right, ctx)?;
-            if str_cmp && matches!(op, BinOp::Eq | BinOp::Ne) {
+            if is_str && matches!(op, BinOp::Add) {
+                ctx.uses_str_cat = true;
+                return Ok(format!("korus_str_cat(({l}), ({r}))"));
+            }
+            if is_str && matches!(op, BinOp::Eq | BinOp::Ne) {
                 let cmp = if matches!(op, BinOp::Eq) { "== 0" } else { "!= 0" };
                 return Ok(format!("(strcmp(({l}), ({r})) {cmp})"));
             }
@@ -184,8 +204,16 @@ fn lower_expr_to_c(e: &Expr, ctx: &mut CGenCtx) -> Result<String, String> {
                     return Ok(format!("(strstr(({h}), ({n})) != NULL)"));
                 }
                 if fname == "len" {
-                    let a = lower_expr_to_c(args.first().ok_or("len needs 1 arg")?, ctx)?;
-                    return Ok(format!("((long long)strlen(({a})))"));
+                    if let Some(first) = args.first() {
+                        if let ExprKind::Ident(lname) = &first.kind {
+                            if ctx.list_vars.contains(lname) {
+                                return Ok(format!("((long long){lname}_len)"));
+                            }
+                        }
+                        let a = lower_expr_to_c(first, ctx)?;
+                        return Ok(format!("((long long)strlen(({a})))"));
+                    }
+                    return Err("len needs 1 arg".into());
                 }
                 let lowered_args: Result<Vec<String>, String> =
                     args.iter().map(|a| lower_expr_to_c(a, ctx)).collect();
@@ -224,6 +252,25 @@ fn lower_block_to_c(
     for st in &b.stmts {
         match st {
             Stmt::Let { name, ty, value, .. } => {
+                if let ExprKind::List(items) = &value.kind {
+                    ctx.uses_list = true;
+                    ctx.list_vars.insert(name.clone());
+                    let is_s = items.first().is_some_and(|x| ctx.is_str_expr(x));
+                    let elem_ty = if is_s { "const char*" } else { "long long" };
+                    let lowered_elems: Result<Vec<String>, String> =
+                        items.iter().map(|x| lower_expr_to_c(x, ctx)).collect();
+                    let elems = lowered_elems?;
+                    if elems.is_empty() {
+                        out.push_str(&format!("{pad}{elem_ty} {name}[1] = {{0}}; size_t {name}_len = 0;\n"));
+                    } else {
+                        let n = elems.len();
+                        out.push_str(&format!(
+                            "{pad}{elem_ty} {name}[] = {{ {} }}; size_t {name}_len = {n};\n",
+                            elems.join(", ")
+                        ));
+                    }
+                    continue;
+                }
                 let cty = match (&value.kind, ty.as_ref()) {
                     (_, Some(t)) => ctx.resolve_c_type(Some(t)),
                     (ExprKind::Str(_), _) => "const char*".into(),
@@ -387,13 +434,34 @@ static const char* korus_sha256_hex(const char* msg) {
 }
 "#;
 
+const C_STR_LIST_HELPER: &str = r#"
+static const char* korus_str_cat(const char* a, const char* b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char* out = (char*)malloc(la + lb + 1);
+    if (!out) { exit(1); }
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb + 1);
+    return out;
+}
+static size_t korus_idx_check(long long idx, size_t len) {
+    if (idx < 0 || (size_t)idx >= len) {
+        fprintf(stderr, "korus index out of bounds: %lld (len=%zu)\n", idx, len);
+        exit(1);
+    }
+    return (size_t)idx;
+}
+"#;
+
 pub fn transpile_program_to_c(prog: &Program) -> Result<String, String> {
     let mut ctx = CGenCtx {
         aliases: BTreeMap::new(),
         structs: BTreeSet::new(),
         str_vars: BTreeSet::new(),
+        list_vars: BTreeSet::new(),
         uses_sha256: false,
         uses_guard: false,
+        uses_str_cat: false,
+        uses_list: false,
     };
 
     for item in &prog.items {
@@ -434,6 +502,7 @@ pub fn transpile_program_to_c(prog: &Program) -> Result<String, String> {
                 main_ret_ty = Some(ret_ty.clone());
             }
             ctx.str_vars.clear();
+            ctx.list_vars.clear();
             let params: Vec<String> = f
                 .params
                 .iter()
@@ -473,6 +542,9 @@ pub fn transpile_program_to_c(prog: &Program) -> Result<String, String> {
          #include <stdlib.h>\n\
          #include <string.h>\n\n",
     );
+    if ctx.uses_str_cat || ctx.uses_list {
+        c.push_str(C_STR_LIST_HELPER);
+    }
     if ctx.uses_guard {
         c.push_str(C_GUARD_HELPERS);
     }
@@ -1353,7 +1425,14 @@ fn handle_kcp_line(state: &mut KcpServeState, raw_line: &str) -> Option<KcpActio
             state.handshake_sig
         )));
     }
-    if let Some(sealed) = line.strip_prefix("CALL ") {
+    let (sealed_opt, bidi_enc) = if let Some(s) = line.strip_prefix("CALL_ENC ") {
+        (Some(s), true)
+    } else if let Some(s) = line.strip_prefix("CALL ") {
+        (Some(s), false)
+    } else {
+        (None, false)
+    };
+    if let Some(sealed) = sealed_opt {
         let mut sp = sealed.trim().splitn(3, '|');
         let ct = sp.next().unwrap_or("");
         let nonce = sp.next().unwrap_or("");
@@ -1364,11 +1443,11 @@ fn handle_kcp_line(state: &mut KcpServeState, raw_line: &str) -> Option<KcpActio
         } else {
             korus_security::crypto::pq_kem_decaps(state.kem_material.as_bytes(), ct)
         };
-        let dec_res = ss_res.and_then(|ss| {
+        let (session_ss, pt_bytes) = match ss_res.and_then(|ss| {
             korus_security::crypto::aead_decrypt_hex(ss.as_bytes(), nonce.as_bytes(), aead_ct)
-        });
-        let pt_bytes = match dec_res {
-            Ok(b) => b,
+                .map(|b| (ss, b))
+        }) {
+            Ok(pair) => pair,
             Err(e) => {
                 return Some(KcpAction::Reply(format!(
                     "{{\"ok\":false,\"error\":\"{}\"}}\n",
@@ -1459,6 +1538,15 @@ fn handle_kcp_line(state: &mut KcpServeState, raw_line: &str) -> Option<KcpActio
                 )
             }
         };
+        if bidi_enc {
+            let rnonce = korus_security::crypto::sha256_hex(format!("kcp-resp:{nonce}").as_bytes());
+            let rct = korus_security::crypto::aead_encrypt_hex(
+                session_ss.as_bytes(),
+                rnonce[..16].as_bytes(),
+                reply.as_bytes(),
+            );
+            return Some(KcpAction::Reply(format!("RESP_ENC {}|{rct}\n", &rnonce[..16])));
+        }
         return Some(KcpAction::Reply(reply));
     }
 

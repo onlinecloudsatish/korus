@@ -874,6 +874,57 @@ mod tests {
         assert_eq!(weight, MLDSA_TAU);
         assert!(c.iter().all(|&v| v == 0 || v == 1 || v == MLDSA_Q - 1));
 
+        // Official NIST ACVP ML-DSA Spec Table 1 (ML-DSA-65 KeyGen SHA2-256(pk||sk) + Sign_internal SHA2-256(sig))
+        for (seed_hex, expected_kh, m_prime_hex, expected_sh) in [
+            (
+                "464756A985E5DF03739D95DD309C1ED9C5B04254CC294E7E7EB9B9365EE15117",
+                "ae95ea0daa80199e7b4a74eb5a1b1dc6c3805bd01d2fa78d7c4fba8c255aa13d",
+                "491101BBA044DE6E44A63796C33CDA051BB05A60725B87AF4BA9DB940C03AC09",
+                "8e08ea0c8db941685b9905a73b0b57bad3500b1f73490480b24375b41230cc04",
+            ),
+            (
+                "235A48DB4CA7916B884F424A8586EFD517E87C64AECEC0FCE9A3CC212BA1522E",
+                "1ac58a909db4d7bc2473ab5e24af768279c76f86a82d448258e24eea4ea6b713",
+                "F8CE85CB2EC474FFBF5A3FFAE029CE6F4526B8D597655067F97F438B81071E9B",
+                "ae9531a01738615b6d33c77b3ff618a86e101fdc4c8504681f0edfa64511ad63",
+            ),
+            (
+                "E13131B705A760305FEFFEBFE99082E2691A444BBEFCC3EDF67D909886200207",
+                "b422093f95cc489c52f4fa2b8973a2fddd44426d1d04d1aaeefc8715d417181f",
+                "CD365512C7E61BBAA130800B37F3BB46AAF1BEEF3742EA8A9010A6DD4576ED0B",
+                "3c55e604deca7b89a99305d7a391c35f66a17c1923f467675ec951c0948d21c9",
+            ),
+        ] {
+            let acvp_seed: [u8; 32] = crate::crypto::hex_decode(seed_hex)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let (acvp_pk, acvp_sk) = mldsa65_keygen_internal(&acvp_seed);
+            let mut pk_sk = Vec::with_capacity(acvp_pk.len() + acvp_sk.len());
+            pk_sk.extend_from_slice(&acvp_pk);
+            pk_sk.extend_from_slice(&acvp_sk);
+            assert_eq!(
+                crate::crypto::sha256_hex(&pk_sk),
+                expected_kh,
+                "ML-DSA-65 KeyGen SHA2-256(pk||sk) mismatch against NIST ACVP Table 1"
+            );
+
+            // FIPS 204 Algorithm 7 deterministic Sign_internal check (M' raw, rnd=0)
+            let m_prime = crate::crypto::hex_decode(m_prime_hex).unwrap();
+            let tr = &acvp_sk[64..128];
+            let mut mu_in = Vec::with_capacity(64 + m_prime.len());
+            mu_in.extend_from_slice(tr);
+            mu_in.extend_from_slice(&m_prime);
+            let mu: [u8; 64] = shake256_bytes(&mu_in, 64).try_into().unwrap();
+            let acvp_sig = mldsa65_sign_mu(&acvp_sk, &mu, &[0u8; 32]);
+            assert_eq!(
+                crate::crypto::sha256_hex(&acvp_sig),
+                expected_sh,
+                "ML-DSA-65 Sign_internal SHA2-256(sig) mismatch against NIST ACVP Table 1"
+            );
+            assert!(mldsa65_verify_mu(&acvp_pk, &mu, &acvp_sig));
+        }
+
         // Tampered message & wrong PK & bit-flipped signature must fail
         assert!(!mldsa65_verify_internal(&pk, b"tampered", &sig));
         let (pk2, _) = mldsa65_keygen_internal(&sha3_256_bytes(b"other-seed"));

@@ -5069,7 +5069,7 @@ fn kcp_tcp_call_remote(
         pt.as_bytes(),
     );
 
-    let frame = format!("CALL mlkem768:{ct}|{}|{aead_ct}\nQUIT\n", &nonce[..16]);
+    let frame = format!("CALL_ENC mlkem768:{ct}|{}|{aead_ct}\nQUIT\n", &nonce[..16]);
     stream.write_all(frame.as_bytes()).map_err(|e| RuntimeError {
         message: format!("Kcp.tcp_call call write failed: {e}"),
         line,
@@ -5081,14 +5081,27 @@ fn kcp_tcp_call_remote(
         message: format!("Kcp.tcp_call reply read failed: {e}"),
         line,
     })?;
-    if !resp_line.contains("\"ok\":true") {
-        let err = extract_json_str_field(&resp_line, "error").unwrap_or(resp_line);
+    let decoded_reply = if let Some(enc) = resp_line.trim().strip_prefix("RESP_ENC ") {
+        let mut rsp = enc.splitn(2, '|');
+        let rnonce = rsp.next().unwrap_or("");
+        let rct = rsp.next().unwrap_or("");
+        let pt = korus_security::crypto::aead_decrypt_hex(ss.as_bytes(), rnonce.as_bytes(), rct)
+            .map_err(|e| RuntimeError {
+                message: format!("Kcp.tcp_call response AEAD decrypt/auth failed: {e}"),
+                line,
+            })?;
+        String::from_utf8_lossy(&pt).to_string()
+    } else {
+        resp_line
+    };
+    if !decoded_reply.contains("\"ok\":true") {
+        let err = extract_json_str_field(&decoded_reply, "error").unwrap_or(decoded_reply);
         return Err(RuntimeError {
             message: format!("Kcp.tcp_call rejected by server: {err}"),
             line,
         });
     }
-    Ok(extract_json_str_field(&resp_line, "output").unwrap_or(resp_line))
+    Ok(extract_json_str_field(&decoded_reply, "output").unwrap_or(decoded_reply))
 }
 
 pub fn sanitize_relative_path(raw: &str, line: usize) -> Result<String, RuntimeError> {

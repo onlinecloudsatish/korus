@@ -529,22 +529,22 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 524"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 527"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
-    assert!(feat_stdout.contains("KOR-F124"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #525 [KOR-NEXT-525]"));
+    assert!(feat_stdout.contains("KOR-F126"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #528 [KOR-NEXT-528]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (525) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (528) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 525"));
-    assert!(f_out.contains("Bounded While Iterations: 525"));
-    assert!(f_out.contains("Implemented & Verified  : 524"));
+    assert!(f_out.contains("Target Feature Capacity : 528"));
+    assert!(f_out.contains("Bounded While Iterations: 528"));
+    assert!(f_out.contains("Implemented & Verified  : 527"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -2103,21 +2103,34 @@ fn e2e_c99_aot_structs_sha256_verify_prove_and_kcp_fips() {
     fs::write(
         &src_kor,
         r#"type Percent = Int where self >= 0 && self <= 100
+type BoundedSq = Int where self >= -1000 && self <= 1000
 struct Metric {
     name: Str,
     score: Int,
+}
+fn check_rel(a: Int, b: Int, c: Int, q: BoundedSq) -> Bool {
+    let b1 = b + 1
+    assert Verify.prove(q * q >= 0)
+    if a < b && b < c {
+        Verify.prove(a < c && a != c && a < b1 && b1 - b == 1)
+    } else {
+        true
+    }
 }
 fn main() -> Int {
     let mut m = Metric { name: "audit-ok", score: 80 }
     m.score += 15
     let p: Percent = 95
+    let nums = [10, 20, 30]
+    let joined = m.name + "-v2"
     assert Verify.prove(p * 2 <= 200)
     assert Verify.prove(Verify.interval_safe(p, p + 5, 0, 100))
-    let clean = Guard.no_sqli(m.name) && Guard.no_cmdi(m.name)
+    let clean = Guard.no_sqli(joined) && Guard.no_cmdi(joined)
     let digest = Crypto.sha256("abc")
     let eq = Crypto.constant_time_eq(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-    let name_ok = m.name == "audit-ok" && contains(m.name, "ok") && len(m.name) == 8
-    if clean && eq && name_ok { m.score } else { 0 }
+    let name_ok = joined == "audit-ok-v2" && contains(joined, "-v2") && len(joined) == 11
+    let rel_ok = check_rel(1, 2, 3, -50)
+    if clean && eq && name_ok && rel_ok && len(nums) == 3 { m.score + nums[1] } else { 0 }
 }
 "#,
     )
@@ -2143,10 +2156,12 @@ fn main() -> Int {
     assert!(c_src.contains("typedef struct"));
     assert!(c_src.contains("korus_sha256_hex"));
     assert!(c_src.contains("korus_guard_no_sqli"));
+    assert!(c_src.contains("korus_str_cat"));
+    assert!(c_src.contains("korus_idx_check"));
 
     let run_bin = Command::new(&out_bin).output().unwrap();
     assert!(run_bin.status.success());
-    assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "95");
+    assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "115");
 
     // 2. Statically reject unprovable Verify.prove and proven division-by-zero
     let bad_prove = dir.join("bad_prove.kor");
@@ -2183,6 +2198,19 @@ fn main() -> Int { 0 }
         .unwrap();
     assert!(!bad_div_out.status.success());
     assert!(String::from_utf8_lossy(&bad_div_out.stderr).contains("division by zero"));
+
+    // 3. Whole-program cross-file inter-procedural taint audit check
+    let cross_dir = dir.join("cross_taint");
+    fs::create_dir_all(&cross_dir).unwrap();
+    fs::write(cross_dir.join("src_in.py"), "def fetch_q():\n    x = request.args\n    return x\n").unwrap();
+    fs::write(cross_dir.join("sink_db.py"), "def run_q(sql_str):\n    cursor.execute(sql_str)\n").unwrap();
+    fs::write(cross_dir.join("entry.py"), "val = fetch_q()\nrun_q(val)\n").unwrap();
+    let cross_audit = Command::new(bin)
+        .args(["audit", cross_dir.to_str().unwrap(), "--os", "all"])
+        .output()
+        .unwrap();
+    let cross_out = String::from_utf8_lossy(&cross_audit.stdout);
+    assert!(cross_out.contains("KOR-DF-CROSS-001"), "missing KOR-DF-CROSS-001 in:\n{cross_out}");
 
     let _ = fs::remove_dir_all(&dir);
 }

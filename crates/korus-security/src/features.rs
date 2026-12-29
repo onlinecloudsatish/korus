@@ -144,6 +144,8 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F122", "Protocols", "KCP Wire Session Upgraded to FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 Handshake (`kcp/2.0+fips203+fips204`)"),
     ("KOR-F123", "PostQuantum", "FIPS 203 §7.2/§7.3 Key Checks, Branchless FO Rejection, FIPS 204 Context Signing & HPKE-PQ/Algebraic KATs"),
     ("KOR-F124", "Compiler", "Expanded Native C99 AOT Backend: Structs, String Ops, Guard, Pure-C99 SHA-256 & Verify Lowering"),
+    ("KOR-F125", "Verification", "Relational Difference-Bound Graph, Non-Linear Square Sign Prover & Official NIST ACVP/HPKE-PQ Byte-Exact KATs"),
+    ("KOR-F126", "Protocols", "Bidirectional AEAD KCP Wire Encryption (CALL_ENC/RESP_ENC) & C99 AOT Bounds-Checked Lists + String Concat"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -177,6 +179,7 @@ const CORE_AUDIT_RULES: &[(&str, &str)] = &[
     ("KOR-DF-004", "Multi-line source-to-sink taint flow reaching eval/deserializer"),
     ("KOR-DF-005", "Multi-line secret propagation flow reaching cleartext log/output"),
     ("KOR-DF-006", "Multi-line untrusted URL propagation flow reaching HTTP SSRF sink"),
+    ("KOR-DF-CROSS-001", "Whole-program cross-file inter-procedural source-to-sink taint flow"),
 ];
 
 pub fn collect_all_features() -> Vec<FeatureItem> {
@@ -312,7 +315,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 524);
+        assert_eq!(report.implemented_count, 527);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

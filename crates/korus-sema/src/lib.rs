@@ -247,10 +247,51 @@ impl Interval {
     }
 }
 
+fn extract_linear_var_offset(expr: &Expr) -> Option<(String, i128)> {
+    match &expr.kind {
+        ExprKind::Ident(v) => Some((v.clone(), 0)),
+        ExprKind::Binary { op: BinOp::Add, left, right } => {
+            if let (Some((v, c)), Some(k)) = (extract_linear_var_offset(left), eval_int_expr(right, 0)) {
+                Some((v, c + k as i128))
+            } else if let (Some(k), Some((v, c))) = (eval_int_expr(left, 0), extract_linear_var_offset(right)) {
+                Some((v, c + k as i128))
+            } else {
+                None
+            }
+        }
+        ExprKind::Binary { op: BinOp::Sub, left, right } => {
+            if let (Some((v, c)), Some(k)) = (extract_linear_var_offset(left), eval_int_expr(right, 0)) {
+                Some((v, c - k as i128))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn expr_syntactically_equal(a: &Expr, b: &Expr) -> bool {
+    match (&a.kind, &b.kind) {
+        (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+        (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
+        (ExprKind::Ident(x), ExprKind::Ident(y)) => x == y,
+        (ExprKind::SelfRef, ExprKind::SelfRef) => true,
+        (ExprKind::Unary { op: op1, expr: e1 }, ExprKind::Unary { op: op2, expr: e2 }) => {
+            op1 == op2 && expr_syntactically_equal(e1, e2)
+        }
+        (
+            ExprKind::Binary { op: op1, left: l1, right: r1 },
+            ExprKind::Binary { op: op2, left: l2, right: r2 },
+        ) => op1 == op2 && expr_syntactically_equal(l1, l2) && expr_syntactically_equal(r1, r2),
+        _ => false,
+    }
+}
+
 struct Checker {
     info: SemanticInfo,
     scopes: Vec<HashMap<String, VarBinding>>,
     intervals: Vec<HashMap<String, Interval>>,
+    rel_edges: Vec<Vec<(String, String, i128)>>,
     active_caps: HashSet<String>,
     current_return_type: Type,
     errors: Vec<SemaError>,
@@ -295,6 +336,7 @@ impl Checker {
             },
             scopes: vec![HashMap::new()],
             intervals: vec![HashMap::new()],
+            rel_edges: vec![Vec::new()],
             active_caps: HashSet::new(),
             current_return_type: Type::Unit,
             errors: Vec::new(),
@@ -489,11 +531,61 @@ impl Checker {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
         self.intervals.push(HashMap::new());
+        self.rel_edges.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
         self.intervals.pop();
+        self.rel_edges.pop();
+    }
+
+    fn add_rel_edge(&mut self, lhs: String, rhs: String, bound: i128) {
+        if let Some(top) = self.rel_edges.last_mut() {
+            top.push((lhs, rhs, bound));
+        }
+    }
+
+    fn clear_rel_edges_for(&mut self, var: &str) {
+        for layer in &mut self.rel_edges {
+            layer.retain(|(u, v, _)| u != var && v != var);
+        }
+    }
+
+    /// Shortest path upper bound on `u - v` implied by active relational edges.
+    fn min_diff_bound(&self, u: &str, v: &str) -> Option<i128> {
+        if u == v {
+            return Some(0);
+        }
+        let edges: Vec<&(String, String, i128)> = self.rel_edges.iter().flat_map(|l| l.iter()).collect();
+        let mut nodes: HashSet<&str> = HashSet::new();
+        nodes.insert(u);
+        nodes.insert(v);
+        for (a, b, _) in &edges {
+            nodes.insert(a.as_str());
+            nodes.insert(b.as_str());
+        }
+        let mut dist: HashMap<&str, i128> = HashMap::new();
+        dist.insert(u, 0);
+        // Relax shortest paths (u - node <= d[node], so if edge (a, b, w) means a - b <= w and u - a <= da => u - b <= da + w?
+        // Wait: edge (u, m, w1) => u - m <= w1; (m, v, w2) => m - v <= w2 => u - v <= w1 + w2!)
+        for _ in 0..nodes.len() {
+            let mut changed = false;
+            for (a, b, w) in &edges {
+                if let Some(&da) = dist.get(a.as_str()) {
+                    let cand = da.saturating_add(*w);
+                    let entry = dist.entry(b.as_str()).or_insert(i128::MAX);
+                    if cand < *entry {
+                        *entry = cand;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        dist.get(v).copied().filter(|&d| d < i128::MAX)
     }
 
     fn bind(&mut self, name: String, ty: Type, mutable: bool) {
@@ -557,8 +649,30 @@ impl Checker {
                 let r = self.eval_expr_interval(right);
                 match op {
                     BinOp::Add => l.add(r),
-                    BinOp::Sub => l.sub(r),
-                    BinOp::Mul => l.mul(r),
+                    BinOp::Sub => {
+                        if let (Some((u, c1)), Some((v, c2))) =
+                            (extract_linear_var_offset(left), extract_linear_var_offset(right))
+                        {
+                            let hi_diff = self
+                                .min_diff_bound(&u, &v)
+                                .map(|d| d.saturating_add(c1).saturating_sub(c2));
+                            let lo_diff = self
+                                .min_diff_bound(&v, &u)
+                                .map(|d| c1.saturating_sub(c2).saturating_sub(d));
+                            if let (Some(lo_d), Some(hi_d)) = (lo_diff, hi_diff) {
+                                return l.sub(r).meet(Interval { lo: lo_d, hi: hi_d });
+                            }
+                        }
+                        l.sub(r)
+                    }
+                    BinOp::Mul => {
+                        let iv = l.mul(r);
+                        if expr_syntactically_equal(left, right) {
+                            Interval { lo: iv.lo.max(0), hi: iv.hi }
+                        } else {
+                            iv
+                        }
+                    }
                     BinOp::Div => l.div(r),
                     BinOp::Mod => l.modulo(r),
                     _ => Interval::top(),
@@ -658,6 +772,21 @@ impl Checker {
                         _ => return,
                     }
                 };
+                if let (Some((u, c1)), Some((v, c2))) =
+                    (extract_linear_var_offset(left), extract_linear_var_offset(right))
+                {
+                    match effective {
+                        BinOp::Le => self.add_rel_edge(u, v, c2 - c1),
+                        BinOp::Lt => self.add_rel_edge(u, v, c2 - c1 - 1),
+                        BinOp::Ge => self.add_rel_edge(v, u, c1 - c2),
+                        BinOp::Gt => self.add_rel_edge(v, u, c1 - c2 - 1),
+                        BinOp::Eq => {
+                            self.add_rel_edge(u.clone(), v.clone(), c2 - c1);
+                            self.add_rel_edge(v, u, c1 - c2);
+                        }
+                        _ => {}
+                    }
+                }
                 if let ExprKind::Ident(var) = &left.kind {
                     let r = self.eval_expr_interval(right);
                     let cur = self.lookup_interval(var).unwrap_or_else(Interval::top);
@@ -723,7 +852,7 @@ impl Checker {
             ExprKind::Binary { op, left, right } => {
                 let l = self.eval_expr_interval(left);
                 let r = self.eval_expr_interval(right);
-                let proven = match op {
+                let mut proven = match op {
                     BinOp::Ge => l.lo >= r.hi,
                     BinOp::Gt => l.lo > r.hi,
                     BinOp::Le => l.hi <= r.lo,
@@ -732,6 +861,27 @@ impl Checker {
                     BinOp::Ne => l.hi < r.lo || r.hi < l.lo,
                     _ => false,
                 };
+                if !proven {
+                    if let (Some((u, c1)), Some((v, c2))) =
+                        (extract_linear_var_offset(left), extract_linear_var_offset(right))
+                    {
+                        proven = match op {
+                            BinOp::Le => self.min_diff_bound(&u, &v).is_some_and(|d| d <= c2 - c1),
+                            BinOp::Lt => self.min_diff_bound(&u, &v).is_some_and(|d| d <= c2 - c1 - 1),
+                            BinOp::Ge => self.min_diff_bound(&v, &u).is_some_and(|d| d <= c1 - c2),
+                            BinOp::Gt => self.min_diff_bound(&v, &u).is_some_and(|d| d <= c1 - c2 - 1),
+                            BinOp::Eq => {
+                                self.min_diff_bound(&u, &v).is_some_and(|d| d <= c2 - c1)
+                                    && self.min_diff_bound(&v, &u).is_some_and(|d| d <= c1 - c2)
+                            }
+                            BinOp::Ne => {
+                                self.min_diff_bound(&u, &v).is_some_and(|d| d <= c2 - c1 - 1)
+                                    || self.min_diff_bound(&v, &u).is_some_and(|d| d <= c1 - c2 - 1)
+                            }
+                            _ => false,
+                        };
+                    }
+                }
                 if proven {
                     Ok(())
                 } else {
@@ -1019,6 +1169,12 @@ impl Checker {
                 };
                 self.bind(name.clone(), final_ty, *mutable);
                 self.bind_interval(name.clone(), bound_iv);
+                if let Some((rhs_var, off)) = extract_linear_var_offset(value) {
+                    if &rhs_var != name {
+                        self.add_rel_edge(name.clone(), rhs_var.clone(), off);
+                        self.add_rel_edge(rhs_var, name.clone(), off.saturating_neg());
+                    }
+                }
             }
             Stmt::Assign {
                 target,
@@ -1038,6 +1194,7 @@ impl Checker {
                                 format!("cannot assign {:?} to `{name}` of type {:?}", vty, b.ty),
                             );
                         }
+                        self.clear_rel_edges_for(name);
                         let cur_iv = self.lookup_interval(name).unwrap_or_else(Interval::top);
                         let val_iv = self.eval_expr_interval(value);
                         let next_iv = match op {
@@ -2149,5 +2306,28 @@ mod tests {
         let prog = Parser::from_source(src).unwrap();
         let errs = check_program(&prog).unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("division by zero")));
+    }
+
+    #[test]
+    fn verify_prove_relational_transitive_and_square_sign() {
+        let src = r#"
+            type SafeRange = Int where self >= -1000 && self <= 1000
+            fn relational_and_sq(a: Int, b: Int, c: Int, r: SafeRange) -> Bool {
+                let b_next = b + 1
+                let sq = r * r
+                let ok_sq = Verify.prove(sq >= 0 && r * r >= 0)
+                if a < b && b < c {
+                    Verify.prove(a < c && a != c && a < b_next && b_next - b == 1)
+                } else {
+                    ok_sq
+                }
+            }
+        "#;
+        let prog = Parser::from_source(src).unwrap();
+        assert!(
+            check_program(&prog).is_ok(),
+            "relational/square proof failed: {:?}",
+            check_program(&prog).err()
+        );
     }
 }

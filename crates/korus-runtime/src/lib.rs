@@ -5198,6 +5198,128 @@ impl Vm {
                 })?;
                 Ok(Value::Float(model.accel_benchmark(&[1, 2, 3, 4], iters)))
             }
+            ("Postman", "send") => {
+                if args.get(1).is_some_and(|v| v.is_tainted()) {
+                    return Err(RuntimeError {
+                        message: "taint error: tainted URL cannot flow into Postman.send".into(),
+                        line,
+                    });
+                }
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Postman.send".into(),
+                        line,
+                    });
+                }
+                let method = args.first().map(|v| v.to_string()).unwrap_or_else(|| "GET".into());
+                let url = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let headers_raw = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let body = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let mut hdrs = Vec::new();
+                for ln in headers_raw.lines() {
+                    if let Some((k, v)) = ln.split_once(':') {
+                        let ck = k.trim();
+                        if !ck.is_empty() && !ck.starts_with('#') {
+                            hdrs.push((ck.to_string(), v.trim().to_string(), true));
+                        }
+                    }
+                }
+                let resp = korus_security::postman::send_http_request(&method, &url, &hdrs, &body)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(format!(
+                    "STATUS={}|MS={}|BYTES={}\n{}",
+                    resp.status, resp.elapsed_ms, resp.size_bytes, resp.pretty_body
+                )))
+            }
+            ("Postman", "save") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow into Postman.save".into(),
+                        line,
+                    });
+                }
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let name = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let method = args.get(2).map(|v| v.to_string()).unwrap_or_else(|| "GET".into());
+                let url = args.get(3).map(|v| v.to_string()).unwrap_or_default();
+                let body = args.get(4).map(|v| v.to_string()).unwrap_or_default();
+                let req = korus_security::postman::SavedHttpRequest {
+                    name,
+                    method,
+                    url,
+                    headers: Vec::new(),
+                    body,
+                };
+                korus_security::postman::save_http_request(Path::new(&dir), &req)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Bool(true))
+            }
+            ("Postman", "load") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let name = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let req = korus_security::postman::load_http_request(Path::new(&dir), &name)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(korus_security::postman::format_http_file(&req)))
+            }
+            ("Postman", "list") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let reqs = korus_security::postman::list_http_requests(Path::new(&dir))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::List(
+                    reqs.into_iter()
+                        .map(|r| Value::Str(format!("{} {} {}", r.name, r.method, r.url)))
+                        .collect(),
+                ))
+            }
+            ("Postman", "import_postman") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let json_p = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let rep = korus_security::postman::import_postman_collection(
+                    Path::new(&json_p),
+                    Path::new(&dir),
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Int(rep.imported as i64))
+            }
+            ("Postman", "import_bruno") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let bru_p = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let rep = korus_security::postman::import_bruno_collection(
+                    Path::new(&bru_p),
+                    Path::new(&dir),
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Int(rep.imported as i64))
+            }
+            ("Postman", "env_resolve") => {
+                let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let env_json = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let map = korus_security::postman::parse_env_json(&env_json);
+                Ok(Value::Str(korus_security::postman::resolve_env_vars(&text, &map)))
+            }
+            ("Postman", "assert_status") => {
+                let resp = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let exp_status = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as u16,
+                    _ => 200,
+                };
+                let exp_sub = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let status_ok = resp.starts_with(&format!("STATUS={exp_status}|"));
+                let sub_ok = exp_sub.is_empty() || resp.contains(&exp_sub);
+                Ok(Value::Bool(status_ok && sub_ok))
+            }
+            ("Postman", "pretty_json") => {
+                let raw = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::postman::pretty_json(&raw)))
+            }
+            ("Postman", "mcp_call") => {
+                let dir = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let line_rpc = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(
+                    korus_security::postman::handle_mcp_jsonrpc_line(Path::new(&dir), &line_rpc)
+                        .unwrap_or_default(),
+                ))
+            }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {
                     return Err(RuntimeError {

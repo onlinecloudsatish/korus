@@ -122,6 +122,7 @@ fn main() {
         "mcp-audit" => tools::cmd_mcp_audit(&args[2..]),
         "kcp-serve" => tools::cmd_kcp_serve(&args[2..]),
         "enterprise" => tools::cmd_enterprise(&args[2..]),
+        "postman" => tools::cmd_postman(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
         "help" | "--help" | "-h" => {
             print_help();
@@ -162,6 +163,8 @@ fn print_help() {
                                                   Start KCP/2.0 Ring-LWE + XMSS capability server (stdio or TCP)\n\
            korus enterprise <keygen|license-mint|license-verify|index|prophecy|shadow-run>\n\
                                                   Enterprise governance, IVF-ANN index, Shadow-FS & Pre-Cognitive Prophecy\n\
+           korus postman <send|run|list|import-postman|import-bruno|mcp|ui>\n\
+                                                  KorusPulse ultra-light Postman alternative (.http, MCP, Web UI)\n\
            korus lsp                              Start JSON-RPC 2.0 Language Server on stdio\n\
            korus trace-view <trace.json>          Verify SHA-256 trace chain & render sequence diagram\n\
            korus disasm <file.kor>                Print compiled VM bytecode\n\

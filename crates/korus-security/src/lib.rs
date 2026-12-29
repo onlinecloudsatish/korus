@@ -13,6 +13,7 @@ pub mod mcp_audit;
 pub mod mldsa65;
 pub mod neural;
 pub mod pqc_std;
+pub mod postman;
 pub mod rules;
 pub mod wal;
 

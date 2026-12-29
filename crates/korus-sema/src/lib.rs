@@ -1405,6 +1405,7 @@ impl Checker {
                         | "Attest"
                         | "Cluster"
                         | "Billing"
+                        | "Postman"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -2211,6 +2212,37 @@ impl Checker {
             | ("Billing", "verify_active")
             | ("Billing", "portal_html")
             | ("Billing", "http_request") => Type::Str,
+            ("Postman", "send") => {
+                if args.get(1).is_some_and(|t| t.contains_taint()) {
+                    self.err(
+                        span,
+                        "taint violation: Tainted URL cannot flow into `Postman.send` without `Security.sanitize_url(...)`",
+                    );
+                }
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Postman.send`",
+                    );
+                }
+                Type::Str
+            }
+            ("Postman", "save") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot flow into `Postman.save`",
+                    );
+                }
+                Type::Bool
+            }
+            ("Postman", "load")
+            | ("Postman", "env_resolve")
+            | ("Postman", "pretty_json")
+            | ("Postman", "mcp_call") => Type::Str,
+            ("Postman", "list") => Type::List(Box::new(Type::Str)),
+            ("Postman", "import_postman") | ("Postman", "import_bruno") => Type::Int,
+            ("Postman", "assert_status") => Type::Bool,
             _ => {
                 self.err(span, format!("unknown capability call `{module}.{method}`"));
                 Type::Any

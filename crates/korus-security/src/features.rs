@@ -158,6 +158,8 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F136", "Protocols", "Multi-Process Post-Quantum Mutual-Auth P2P Raft (`MlKem768`+`MlDsa65`+`AEAD`) (`Cluster.pqc_rpc`, `raft-peer`)"),
     ("KOR-F137", "AI", "Unrolled 8-Wide SIMD-Vectorizable Int8 Kernel (`gpu simd` / `Neural.accel_benchmark`) & Pretrained Security Nano-LM"),
     ("KOR-F138", "Enterprise", "Hosted Concurrent HTTP/1.1 Self-Serve Billing Web Portal, Webhook & CRL Verify Server (`billing-serve`, `Billing.http_request`)"),
+    ("KOR-F139", "Applications", "KorusPulse Ultra-Light Postman Alternative: HTTP/TLS Client, `.http` Workspace, Postman v2.0/v2.1 & Bruno Importers, Env & Assertions (`Postman`)"),
+    ("KOR-F140", "CLI", "KorusPulse Concurrent Web GUI Server & Secret-Redacted MCP JSON-RPC Server (`korus postman ui`, `korus postman mcp`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -329,7 +331,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 539);
+        assert_eq!(report.implemented_count, 541);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

@@ -1,0 +1,28 @@
+// KorusPulse — Complete Postman & Transfuse Alternative written in Korus (.kor)
+// Compile to native binary via: `korus compile examples/postman_app.kor --out koruspulse`
+
+fn format_endpoint(raw_url: Str, env_json: Str) -> Str {
+    Postman.env_resolve(raw_url, env_json)
+}
+
+workflow main() -> Str needs { Trace } {
+    let env = "{\"base\":\"http://127.0.0.1:8080\",\"ver\":\"v1\"}"
+    let target = format_endpoint("{{base}}/{{ver}}/health", env)
+    assert target == "http://127.0.0.1:8080/v1/health"
+
+    let pretty = Postman.pretty_json("{\"service\":\"KorusPulse\",\"status\":\"ready\"}")
+    assert contains(pretty, "\n  \"service\": \"KorusPulse\"")
+    "KorusPulse Ready -> " + target
+}
+
+test "postman env resolution, json formatting, assertions, and secret leak guard" {
+    let env = "{\"host\":\"api.korus.dev\",\"ver\":\"v2\"}"
+    assert Postman.env_resolve("https://{{host}}/{{ver}}/ping", env) == "https://api.korus.dev/v2/ping"
+    let p = Postman.pretty_json("{\"ok\":true,\"items\":[1,2]}")
+    assert contains(p, "\"ok\": true")
+
+    let fake_resp = "STATUS=200|MS=3|BYTES=11\n{\"ok\":true}"
+    assert Postman.assert_status(fake_resp, 200, "\"ok\":true")
+    assert !Postman.assert_status(fake_resp, 404, "")
+    assert !Postman.assert_status(fake_resp, 200, "missing")
+}

@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=539")
+    assert contains(audit, "implemented=541")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=539")
+    assert contains(audit, "implemented=541")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -316,8 +316,8 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let kcp_msg = Kcp.seal_call(kcp_pk, "kcp-ent", "secure-args")
     assert Kcp.open_call("kcp-srv-seed", kcp_msg) == "secure-args"
 
-    assert Matrix.n_plus_1_scope() == 540
-    assert contains(Matrix.next_frontier(), "SLOT#540|KOR-NEXT-540|")
+    assert Matrix.n_plus_1_scope() == 542
+    assert contains(Matrix.next_frontier(), "SLOT#542|KOR-NEXT-542|")
     assert Crypto.sha3_256("abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
 
     let ml_ek = MlKem768.keygen_ek("fips203-example-seed")
@@ -399,4 +399,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let billed_lic = Billing.webhook_process("bill", chk)
     assert contains(Billing.verify_active("bill", billed_lic, ent_pk), "tier=pro")
     assert contains(Billing.portal_html(ent_pk), "Korus Enterprise Sovereign Licensing")
+
+    assert contains(Postman.pretty_json("{\"client\":\"KorusPulse\"}"), "\"client\": \"KorusPulse\"")
+    assert Postman.env_resolve("{{host}}/v1", "{\"host\":\"127.0.0.1\"}") == "127.0.0.1/v1"
 }

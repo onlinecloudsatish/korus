@@ -59,7 +59,7 @@ fn e2e_cli_checks_and_tests_all_examples() {
         String::from_utf8_lossy(&test_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&test_out.stdout);
-    assert!(stdout.contains("8 passed, 0 failed"), "got:\n{stdout}");
+    assert!(stdout.contains("9 passed, 0 failed"), "got:\n{stdout}");
 }
 
 #[test]
@@ -529,7 +529,7 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 539"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 541"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
@@ -538,16 +538,17 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("KOR-F132"));
     assert!(feat_stdout.contains("KOR-F135"));
     assert!(feat_stdout.contains("KOR-F138"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #540 [KOR-NEXT-540]"));
+    assert!(feat_stdout.contains("KOR-F140"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #542 [KOR-NEXT-542]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (540) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (542) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 540"));
-    assert!(f_out.contains("Bounded While Iterations: 540"));
-    assert!(f_out.contains("Implemented & Verified  : 539"));
+    assert!(f_out.contains("Target Feature Capacity : 542"));
+    assert!(f_out.contains("Bounded While Iterations: 542"));
+    assert!(f_out.contains("Implemented & Verified  : 541"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -2670,6 +2671,176 @@ fn e2e_multi_process_pqc_raft_cluster_live_billing_http_and_pretrained_lm() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_postman_alternative_cli_ui_mcp_and_compiled_app() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_postman_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // 1. Start live KorusPulse Web UI & API server (`korus postman ui`)
+    let mut ui_srv = Command::new(bin)
+        .args(["postman", "ui", "--dir", ws.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ui_out = BufReader::new(ui_srv.stdout.take().unwrap());
+    let mut listen_line = String::new();
+    ui_out.read_line(&mut listen_line).unwrap();
+    let addr = listen_line
+        .trim()
+        .strip_prefix("POSTMAN_UI_LISTENING ")
+        .unwrap()
+        .to_string();
+
+    // 2. CLI `korus postman send` + `--save` + `--assert-status`
+    let send_out = Command::new(bin)
+        .args([
+            "postman",
+            "send",
+            "GET",
+            &format!("http://{addr}/"),
+            "--save",
+            "ui_home",
+            "--dir",
+            ws.to_str().unwrap(),
+            "--assert-status",
+            "200",
+            "--assert-contains",
+            "KorusPulse",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        send_out.status.success(),
+        "postman send failed:\n{}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+
+    // 3. Postman v2.1 JSON import (nested folder, {{base_url}}, bearer token) + Bruno .bru import
+    let pm_json = format!(
+        r#"{{"info":{{"name":"LiveTest"}},"variable":[{{"key":"srv","value":"http://{addr}"}}],"item":[{{"name":"API","item":[{{"name":"List Saved","request":{{"method":"GET","auth":{{"type":"bearer","bearer":[{{"key":"token","value":"secret-pm-tok"}}]}},"url":{{"raw":"{{{{srv}}}}/api/requests"}}}}}}]}}]}}"#
+    );
+    let pm_path = dir.join("col.postman_collection.json");
+    fs::write(&pm_path, pm_json).unwrap();
+    let imp_pm = Command::new(bin)
+        .args([
+            "postman",
+            "import-postman",
+            pm_path.to_str().unwrap(),
+            "--out",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_pm.status.success());
+    assert!(String::from_utf8_lossy(&imp_pm.stdout).contains("Imported 1 Postman request(s)"));
+
+    let bru_path = dir.join("home_env.bru");
+    fs::write(
+        &bru_path,
+        "meta {\n  name: home_env\n}\nget {\n  url: http://{{host}}/\n}\n",
+    )
+    .unwrap();
+    let imp_bru = Command::new(bin)
+        .args([
+            "postman",
+            "import-bruno",
+            bru_path.to_str().unwrap(),
+            "--out",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_bru.status.success());
+
+    // 4. `korus postman run` with Environment JSON variable substitution & assertions
+    let env_path = dir.join("local.env.json");
+    fs::write(&env_path, format!("{{\"host\":\"{addr}\"}}")).unwrap();
+    let run_saved = Command::new(bin)
+        .args([
+            "postman",
+            "run",
+            "home_env",
+            "--dir",
+            ws.to_str().unwrap(),
+            "--env",
+            env_path.to_str().unwrap(),
+            "--assert-status",
+            "200",
+            "--assert-contains",
+            "KorusPulse",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_saved.status.success());
+
+    // 5. `korus postman mcp` live stdio JSON-RPC 2.0 server with automatic Authorization redaction
+    let mut mcp_srv = Command::new(bin)
+        .args(["postman", "mcp", "--dir", ws.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut sin = mcp_srv.stdin.take().unwrap();
+        writeln!(sin, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}}").unwrap();
+        writeln!(sin, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}").unwrap();
+        writeln!(
+            sin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"read_request\",\"arguments\":{{\"name\":\"API - List Saved\"}}}}}}"
+        )
+        .unwrap();
+        writeln!(
+            sin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"send_request\",\"arguments\":{{\"name\":\"API - List Saved\"}}}}}}"
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_srv.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_s = String::from_utf8_lossy(&mcp_out.stdout);
+    assert!(mcp_s.contains("\"korus-postman\""));
+    assert!(mcp_s.contains("REDACTED_BY_KORUS"));
+    assert!(!mcp_s.contains("secret-pm-tok"));
+    assert!(mcp_s.contains("HTTP 200 OK"), "mcp_s={mcp_s}");
+
+    // 6. Compile & execute `examples/postman_app.kor` standalone native binary via `korus compile`
+    let app_kor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join("postman_app.kor");
+    let app_bin = dir.join("koruspulse");
+    let comp = Command::new(bin)
+        .args(["compile", app_kor.to_str().unwrap(), "--out", app_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        comp.status.success(),
+        "compile postman_app failed:\n{}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let exec_app = Command::new(&app_bin).output().unwrap();
+    assert!(exec_app.status.success());
+    assert!(String::from_utf8_lossy(&exec_app.stdout).contains("KorusPulse Ready"));
+
+    // Cleanly stop UI server
+    let _ = Command::new(bin)
+        .args(["postman", "send", "GET", &format!("http://{addr}/shutdown")])
+        .output();
+    let _ = ui_srv.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 
 

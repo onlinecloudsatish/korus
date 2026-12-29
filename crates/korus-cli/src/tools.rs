@@ -2420,3 +2420,320 @@ pub fn cmd_enterprise(args: &[String]) -> i32 {
         }
     }
 }
+
+pub fn cmd_postman(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    match sub {
+        "send" => {
+            if args.len() < 3 {
+                eprintln!("usage: korus postman send <METHOD> <URL> [-H K:V] [-d BODY] [--env FILE.json] [--save NAME] [--dir WS] [--assert-status CODE] [--assert-contains STR]");
+                return 1;
+            }
+            let method = args[1].clone();
+            let mut url = args[2].clone();
+            let mut headers: Vec<(String, String, bool)> = Vec::new();
+            let mut body = String::new();
+            let mut env_file: Option<String> = None;
+            let mut save_name: Option<String> = None;
+            let mut ws_dir = ".korus-postman".to_string();
+            let mut exp_status: Option<u16> = None;
+            let mut exp_sub = String::new();
+
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-H" | "--header" if i + 1 < args.len() => {
+                        if let Some((k, v)) = args[i + 1].split_once(':') {
+                            headers.push((k.trim().to_string(), v.trim().to_string(), true));
+                        }
+                        i += 2;
+                    }
+                    "-d" | "--data" | "--body" if i + 1 < args.len() => {
+                        body = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--env" if i + 1 < args.len() => {
+                        env_file = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--save" if i + 1 < args.len() => {
+                        save_name = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--dir" if i + 1 < args.len() => {
+                        ws_dir = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--assert-status" if i + 1 < args.len() => {
+                        exp_status = args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--assert-contains" if i + 1 < args.len() => {
+                        exp_sub = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus postman send` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if let Some(ref ef) = env_file {
+                if let Ok(raw) = fs::read_to_string(ef) {
+                    let env_map = korus_security::postman::parse_env_json(&raw);
+                    url = korus_security::postman::resolve_env_vars(&url, &env_map);
+                    body = korus_security::postman::resolve_env_vars(&body, &env_map);
+                    for (_, v, _) in &mut headers {
+                        *v = korus_security::postman::resolve_env_vars(v, &env_map);
+                    }
+                }
+            }
+            if let Some(ref sname) = save_name {
+                let saved = korus_security::postman::SavedHttpRequest {
+                    name: sname.clone(),
+                    method: method.clone(),
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    body: body.clone(),
+                };
+                if let Err(e) = korus_security::postman::save_http_request(Path::new(&ws_dir), &saved) {
+                    eprintln!("postman save error: {e}");
+                    return 1;
+                }
+            }
+            match korus_security::postman::send_http_request(&method, &url, &headers, &body) {
+                Ok(resp) => {
+                    println!(
+                        "HTTP {} {} | {} ms | {} bytes\n{}",
+                        resp.status, resp.status_text, resp.elapsed_ms, resp.size_bytes, resp.pretty_body
+                    );
+                    if let Some(code) = exp_status {
+                        if let Err(e) = korus_security::postman::assert_response(&resp, code, &exp_sub) {
+                            eprintln!("{e}");
+                            return 2;
+                        }
+                    } else if !exp_sub.is_empty() {
+                        if let Err(e) = korus_security::postman::assert_response(&resp, 0, &exp_sub) {
+                            eprintln!("{e}");
+                            return 2;
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("postman send error: {e}");
+                    1
+                }
+            }
+        }
+        "run" => {
+            if args.len() < 2 {
+                eprintln!("usage: korus postman run <NAME> [--dir WS] [--env FILE.json] [--assert-status CODE] [--assert-contains STR]");
+                return 1;
+            }
+            let name = &args[1];
+            let mut ws_dir = ".korus-postman".to_string();
+            let mut env_file: Option<String> = None;
+            let mut exp_status: Option<u16> = None;
+            let mut exp_sub = String::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dir" if i + 1 < args.len() => {
+                        ws_dir = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--env" if i + 1 < args.len() => {
+                        env_file = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--assert-status" if i + 1 < args.len() => {
+                        exp_status = args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--assert-contains" if i + 1 < args.len() => {
+                        exp_sub = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus postman run` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            let mut req = match korus_security::postman::load_http_request(Path::new(&ws_dir), name) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            if let Some(ref ef) = env_file {
+                if let Ok(raw) = fs::read_to_string(ef) {
+                    let env_map = korus_security::postman::parse_env_json(&raw);
+                    req.url = korus_security::postman::resolve_env_vars(&req.url, &env_map);
+                    req.body = korus_security::postman::resolve_env_vars(&req.body, &env_map);
+                    for (_, v, _) in &mut req.headers {
+                        *v = korus_security::postman::resolve_env_vars(v, &env_map);
+                    }
+                }
+            }
+            match korus_security::postman::send_http_request(&req.method, &req.url, &req.headers, &req.body) {
+                Ok(resp) => {
+                    println!(
+                        "HTTP {} {} | {} ms | {} bytes\n{}",
+                        resp.status, resp.status_text, resp.elapsed_ms, resp.size_bytes, resp.pretty_body
+                    );
+                    if let Some(code) = exp_status {
+                        if let Err(e) = korus_security::postman::assert_response(&resp, code, &exp_sub) {
+                            eprintln!("{e}");
+                            return 2;
+                        }
+                    } else if !exp_sub.is_empty() {
+                        if let Err(e) = korus_security::postman::assert_response(&resp, 0, &exp_sub) {
+                            eprintln!("{e}");
+                            return 2;
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("postman run error: {e}");
+                    1
+                }
+            }
+        }
+        "list" => {
+            let mut ws_dir = ".korus-postman".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--dir" && i + 1 < args.len() {
+                    ws_dir = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            match korus_security::postman::list_http_requests(Path::new(&ws_dir)) {
+                Ok(list) => {
+                    for r in list {
+                        println!("{} | {} {}", r.name, r.method, r.url);
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        "import-postman" => {
+            if args.len() < 2 {
+                eprintln!("usage: korus postman import-postman <FILE.json> [--out WS]");
+                return 1;
+            }
+            let src = &args[1];
+            let mut out_dir = ".korus-postman".to_string();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--out" && i + 1 < args.len() {
+                    out_dir = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            match korus_security::postman::import_postman_collection(Path::new(src), Path::new(&out_dir)) {
+                Ok(rep) => {
+                    println!("Imported {} Postman request(s) into `{out_dir}`", rep.imported);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("import-postman failed: {e}");
+                    1
+                }
+            }
+        }
+        "import-bruno" => {
+            if args.len() < 2 {
+                eprintln!("usage: korus postman import-bruno <PATH> [--out WS]");
+                return 1;
+            }
+            let src = &args[1];
+            let mut out_dir = ".korus-postman".to_string();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--out" && i + 1 < args.len() {
+                    out_dir = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            match korus_security::postman::import_bruno_collection(Path::new(src), Path::new(&out_dir)) {
+                Ok(rep) => {
+                    println!("Imported {} Bruno request(s) into `{out_dir}`", rep.imported);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("import-bruno failed: {e}");
+                    1
+                }
+            }
+        }
+        "mcp" => {
+            let mut ws_dir = ".korus-postman".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--dir" && i + 1 < args.len() {
+                    ws_dir = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            korus_security::postman::serve_postman_mcp_stdio(Path::new(&ws_dir))
+        }
+        "ui" => {
+            let mut ws_dir = ".korus-postman".to_string();
+            let mut listen = "127.0.0.1:0".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dir" if i + 1 < args.len() => {
+                        ws_dir = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus postman ui` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if let Err(e) = korus_security::postman::serve_postman_ui(Path::new(&ws_dir), &listen, None) {
+                eprintln!("postman ui failed: {e}");
+                return 1;
+            }
+            0
+        }
+        _ => {
+            println!(
+                "korus postman — KorusPulse Ultra-Light Postman Alternative (.http, Env, Test Assertions, MCP, Web UI)\n\
+                 \n\
+                 SUBCOMMANDS:\n\
+                   korus postman send <METHOD> <URL> [-H K:V] [-d BODY] [--env ENV.json] [--save NAME] [--dir WS] [--assert-status CODE]\n\
+                   korus postman run <NAME> [--dir WS] [--env ENV.json] [--assert-status CODE] [--assert-contains STR]\n\
+                   korus postman list [--dir WS]\n\
+                   korus postman import-postman <collection.json> [--out WS]\n\
+                   korus postman import-bruno <bruno_dir_or_file> [--out WS]\n\
+                   korus postman mcp [--dir WS]\n\
+                   korus postman ui [--dir WS] [--listen HOST:PORT]"
+            );
+            0
+        }
+    }
+}

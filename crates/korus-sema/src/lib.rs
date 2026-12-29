@@ -1402,6 +1402,9 @@ impl Checker {
                         | "Shadow"
                         | "Prophecy"
                         | "Enterprise"
+                        | "Attest"
+                        | "Cluster"
+                        | "Billing"
                 ) {
                     return Type::Module(name.clone());
                 }
@@ -2159,7 +2162,8 @@ impl Checker {
             ("Neural", "bpe_train") => Type::Int,
             ("Neural", "bpe_encode") | ("Neural", "generate") => Type::List(Box::new(Type::Int)),
             ("Neural", "bpe_decode") => Type::Str,
-            ("Neural", "transformer_init") => Type::Bool,
+            ("Neural", "transformer_init") | ("Neural", "save") | ("Neural", "load") => Type::Bool,
+            ("Neural", "train_lm") => Type::Float,
             ("Shadow", "begin") | ("Shadow", "verify") => Type::Bool,
             ("Shadow", "write") => {
                 if args.iter().any(|t| t.contains_secret()) {
@@ -2181,6 +2185,27 @@ impl Checker {
             | ("Enterprise", "keygen_sk")
             | ("Enterprise", "mint_license") => Type::Str,
             ("Enterprise", "verify_license") | ("Enterprise", "check_quota") => Type::Bool,
+            ("Attest", "tpm_quote") => Type::Str,
+            ("Attest", "verify_quote") => Type::Bool,
+            ("Cluster", "raft") | ("Cluster", "set_alive") => Type::Bool,
+            ("Cluster", "elect") => Type::Int,
+            ("Cluster", "replicate")
+            | ("Cluster", "read")
+            | ("Cluster", "status")
+            | ("Cluster", "tcp_send") => Type::Str,
+            ("Billing", "init") => {
+                if args.iter().any(|t| t.contains_secret()) {
+                    self.err(
+                        span,
+                        "information-flow leak: Secret value cannot be passed to `Billing.init` raw tag",
+                    );
+                }
+                Type::Bool
+            }
+            ("Billing", "checkout")
+            | ("Billing", "webhook_process")
+            | ("Billing", "verify_active")
+            | ("Billing", "portal_html") => Type::Str,
             _ => {
                 self.err(span, format!("unknown capability call `{module}.{method}`"));
                 Type::Any

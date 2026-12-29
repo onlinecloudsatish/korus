@@ -296,6 +296,8 @@ pub struct SharedEngine {
     pub bpe_tokenizers: Mutex<HashMap<String, korus_security::neural::BpeTokenizer>>,
     pub neural_models: Mutex<HashMap<String, korus_security::neural::TinyTransformer>>,
     pub shadow_workspaces: Mutex<HashMap<String, korus_security::enterprise::ShadowWorkspace>>,
+    pub raft_clusters: Mutex<HashMap<String, korus_security::attest_cluster::RaftCluster>>,
+    pub billing_registries: Mutex<HashMap<String, korus_security::attest_cluster::BillingRegistry>>,
     pub seq: AtomicU64,
     pub steps_executed: AtomicU64,
     pub max_steps: u64,
@@ -349,6 +351,8 @@ impl SharedEngine {
             bpe_tokenizers: Mutex::new(HashMap::new()),
             neural_models: Mutex::new(HashMap::new()),
             shadow_workspaces: Mutex::new(HashMap::new()),
+            raft_clusters: Mutex::new(HashMap::new()),
+            billing_registries: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             steps_executed: AtomicU64::new(0),
             max_steps: 5_000_000,
@@ -4905,6 +4909,225 @@ impl Vm {
                     Err(_) => false,
                 };
                 Ok(Value::Bool(ok))
+            }
+            ("Neural", "train_lm") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let tokens: Vec<u16> = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::List(items)) => items
+                        .iter()
+                        .filter_map(|v| match v.untaint() {
+                            Value::Int(n) => u16::try_from(*n).ok(),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let epochs = match args.get(2).map(|v| v.untaint()) {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => 10,
+                };
+                let lr = match args.get(3).map(|v| v.untaint()) {
+                    Some(Value::Float(x)) => *x as f32,
+                    Some(Value::Int(n)) => *n as f32,
+                    _ => 0.25,
+                };
+                let mut map = self.engine.neural_models.lock().unwrap();
+                let model = map.get_mut(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Neural model `{name}`"),
+                    line,
+                })?;
+                let (_init_loss, final_loss) = model.train_lm(&tokens, epochs, lr);
+                Ok(Value::Float(final_loss as f64))
+            }
+            ("Neural", "save") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let path = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.neural_models.lock().unwrap();
+                let model = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Neural model `{name}`"),
+                    line,
+                })?;
+                model
+                    .save_binary(Path::new(&path))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Bool(true))
+            }
+            ("Neural", "load") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let path = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let model = korus_security::neural::TinyTransformer::load_binary(Path::new(&path))
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.neural_models.lock().unwrap().insert(name, model);
+                Ok(Value::Bool(true))
+            }
+            ("Attest", "tpm_quote") => {
+                let target = args.first().map(|v| v.to_string()).unwrap_or_else(|| ".".into());
+                let nonce = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let sk = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let quote = korus_security::attest_cluster::generate_tpm_quote(
+                    Path::new(&target),
+                    &nonce,
+                    &sk,
+                )
+                .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(quote.to_bundle()))
+            }
+            ("Attest", "verify_quote") => {
+                let bundle = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let nonce = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let pk = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Bool(korus_security::attest_cluster::verify_tpm_quote(
+                    &bundle, &nonce, &pk,
+                )))
+            }
+            ("Cluster", "raft") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let node_ids: Vec<String> = match args.get(1).map(|v| v.untaint()) {
+                    Some(Value::List(items)) => items.iter().map(|v| v.to_string()).collect(),
+                    _ => vec!["node-1".into(), "node-2".into(), "node-3".into()],
+                };
+                let c = korus_security::attest_cluster::RaftCluster::new(&name, &node_ids)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                self.engine.raft_clusters.lock().unwrap().insert(name, c);
+                Ok(Value::Bool(true))
+            }
+            ("Cluster", "elect") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let cand = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.raft_clusters.lock().unwrap();
+                let c = map.get_mut(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Raft cluster `{name}`"),
+                    line,
+                })?;
+                let term = c
+                    .elect_leader(&cand)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Int(term as i64))
+            }
+            ("Cluster", "set_alive") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let node = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let alive = matches!(args.get(2).map(|v| v.untaint()), Some(Value::Bool(true)));
+                let mut map = self.engine.raft_clusters.lock().unwrap();
+                let c = map.get_mut(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Raft cluster `{name}`"),
+                    line,
+                })?;
+                c.set_node_alive(&node, alive)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Bool(true))
+            }
+            ("Cluster", "replicate") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let k = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let v = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let mut map = self.engine.raft_clusters.lock().unwrap();
+                let c = map.get_mut(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Raft cluster `{name}`"),
+                    line,
+                })?;
+                let (term, idx, hash) = c
+                    .replicate(&k, &v)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(format!("term={term}|index={idx}|hash={hash}")))
+            }
+            ("Cluster", "read") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let node_s = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let key = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.raft_clusters.lock().unwrap();
+                let c = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Raft cluster `{name}`"),
+                    line,
+                })?;
+                let node_opt = if node_s.is_empty() { None } else { Some(node_s.as_str()) };
+                Ok(Value::Str(c.read_key(node_opt, &key).unwrap_or_default()))
+            }
+            ("Cluster", "status") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.raft_clusters.lock().unwrap();
+                let c = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Raft cluster `{name}`"),
+                    line,
+                })?;
+                Ok(Value::Str(c.status_summary()))
+            }
+            ("Cluster", "tcp_send") => {
+                let addr = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let cmd = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let reply = korus_security::attest_cluster::cluster_tcp_send(&addr, &cmd)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(reply))
+            }
+            ("Billing", "init") => {
+                if args.iter().any(|v| v.is_secret()) {
+                    return Err(RuntimeError {
+                        message: "security error: Secret value cannot flow directly into Billing.init".into(),
+                        line,
+                    });
+                }
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let wh_key = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let sk = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                self.engine.billing_registries.lock().unwrap().insert(
+                    name,
+                    korus_security::attest_cluster::BillingRegistry::new(&wh_key, &sk),
+                );
+                Ok(Value::Bool(true))
+            }
+            ("Billing", "checkout") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let tenant = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let tier_s = args.get(2).map(|v| v.to_string()).unwrap_or_else(|| "pro".into());
+                let tier = korus_security::enterprise::LicenseTier::parse(&tier_s)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                let map = self.engine.billing_registries.lock().unwrap();
+                let reg = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Billing registry `{name}`"),
+                    line,
+                })?;
+                let ts = korus_security::enterprise::current_unix_secs();
+                let rec = reg
+                    .create_signed_checkout(&tenant, tier, ts)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(format!("{}||{}", rec.signature_header, rec.payload_json)))
+            }
+            ("Billing", "webhook_process") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let bundle = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let Some((sig_hdr, raw_json)) = bundle.split_once("||") else {
+                    return Err(RuntimeError {
+                        message: "Billing.webhook_process expects `<sig_header>||<payload_json>`".into(),
+                        line,
+                    });
+                };
+                let mut map = self.engine.billing_registries.lock().unwrap();
+                let reg = map.get_mut(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Billing registry `{name}`"),
+                    line,
+                })?;
+                let out = reg
+                    .process_webhook(sig_hdr, raw_json)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(out))
+            }
+            ("Billing", "verify_active") => {
+                let name = args.first().map(|v| v.to_string()).unwrap_or_default();
+                let token = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                let pk = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let map = self.engine.billing_registries.lock().unwrap();
+                let reg = map.get(&name).ok_or_else(|| RuntimeError {
+                    message: format!("unknown Billing registry `{name}`"),
+                    line,
+                })?;
+                let res = reg
+                    .verify_active_license(&token, &pk)
+                    .map_err(|e| RuntimeError { message: e, line })?;
+                Ok(Value::Str(res))
+            }
+            ("Billing", "portal_html") => {
+                let pk = args.first().map(|v| v.to_string()).unwrap_or_default();
+                Ok(Value::Str(korus_security::attest_cluster::billing_portal_html(&pk)))
             }
             ("Llm", "complete") => {
                 if args.iter().any(|v| v.is_secret()) {

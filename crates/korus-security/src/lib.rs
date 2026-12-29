@@ -1,5 +1,6 @@
 pub mod agentic;
 pub mod ann_rag;
+pub mod attest_cluster;
 pub mod cfg;
 pub mod crypto;
 pub mod dataflow;

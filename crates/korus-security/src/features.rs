@@ -152,6 +152,9 @@ const CORE_COMPILER_AND_ORCH_FEATURES: &[(&str, &str, &str)] = &[
     ("KOR-F130", "Sandbox", "Speculative Shadow-FS Side-Effect Shadow Diff & Strict Security Pre-Commit Gate (`Shadow.diff`)"),
     ("KOR-F131", "Prophecy", "Pre-Cognitive Future Cascade Simulator (GBDT + Monte Carlo CVaR95 + FIPS 204 Certificate) (`Prophecy`)"),
     ("KOR-F132", "Enterprise", "Open-Core Enterprise FIPS 204 ML-DSA-65 Tiered Subscription Licensing & Governance (`Enterprise`, `korus enterprise`)"),
+    ("KOR-F133", "Security", "Hardware TPM 2.0 / TEE Remote Quote Attestation with SHA-256 PCRs & FIPS 204 Signatures (`Attest.tpm_quote`)"),
+    ("KOR-F134", "Orchestration", "Multi-Node Byzantine Raft Cluster & Live TCP State Replicator (`Cluster.raft`, `Cluster.tcp_send`)"),
+    ("KOR-F135", "AI", "Pure-Rust Cross-Entropy LM Backprop (`Neural.train_lm`), `KORNLM1!` Checkpoints & HMAC Webhook Billing (`Billing`)"),
 ];
 
 const CORE_AUDIT_RULES: &[(&str, &str)] = &[
@@ -279,6 +282,8 @@ pub fn discover_next_frontier() -> FrontierProposal {
         ("shadow diff", "Sandbox", "Speculative Shadow-FS Side-Effect Diff Before Tool Commit (`Shadow.diff`)"),
         ("tpm attestation", "Security", "Hardware TPM 2.0 / TEE Remote Quote Attestor (`Attest.tpm_quote`)"),
         ("raft cluster", "Orchestration", "Multi-Node Byzantine Raft Swarm State Replicator (`Cluster.raft`)"),
+        ("gpu simd", "AI", "Hardware-Accelerated SIMD/Vulkan/Metal Tensor Kernel Backend (`Neural.accel`)"),
+        ("federated learning", "AI", "Differential-Privacy Byzantine-Resilient Federated Model Aggregator (`Fed.aggregate`)"),
     ];
 
     for (needle, cat, title) in candidates {
@@ -321,7 +326,7 @@ mod tests {
         assert_eq!(report.loop_iterations, 500);
         assert!(report.loop_stopped_cleanly);
         assert!(report.all_implemented_verified);
-        assert_eq!(report.implemented_count, 533);
+        assert_eq!(report.implemented_count, 536);
         assert_eq!(report.uncovered_slots, 0);
         assert_eq!(SUPPORTED_LANGUAGES.len(), 80);
     }

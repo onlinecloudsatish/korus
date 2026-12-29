@@ -19,7 +19,7 @@ workflow main() -> Str needs { Trace, Fs } {
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
     assert contains(audit, "iterations=500")
-    assert contains(audit, "implemented=533")
+    assert contains(audit, "implemented=536")
 
     // 3. Polyglot language recognition across all 80 languages
     let langs = Polyglot.languages()
@@ -219,7 +219,7 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert res == 500
     let audit = Matrix.run_loop_check(500)
     assert contains(audit, "stopped=true")
-    assert contains(audit, "implemented=533")
+    assert contains(audit, "implemented=536")
     assert len(Polyglot.languages()) == 80
     assert Polyglot.detect("app.kt") == "kotlin"
     assert Polyglot.detect("PAYROLL.cbl") == "cobol"
@@ -316,8 +316,8 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let kcp_msg = Kcp.seal_call(kcp_pk, "kcp-ent", "secure-args")
     assert Kcp.open_call("kcp-srv-seed", kcp_msg) == "secure-args"
 
-    assert Matrix.n_plus_1_scope() == 534
-    assert contains(Matrix.next_frontier(), "SLOT#534|KOR-NEXT-534|")
+    assert Matrix.n_plus_1_scope() == 537
+    assert contains(Matrix.next_frontier(), "SLOT#537|KOR-NEXT-537|")
     assert Crypto.sha3_256("abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
 
     let ml_ek = MlKem768.keygen_ek("fips203-example-seed")
@@ -358,6 +358,8 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     let enc_ids = Neural.bpe_encode("ent_tok", "post quantum")
     assert Neural.bpe_decode("ent_tok", enc_ids) == "post quantum"
     assert Neural.transformer_init("tiny_t", vocab_n, 16, 2, 7)
+    let lm_loss = Neural.train_lm("tiny_t", enc_ids, 6, 0.25)
+    assert lm_loss >= 0.0
     let gen_ids = Neural.generate("tiny_t", enc_ids, 2)
     assert len(gen_ids) == 2
 
@@ -377,4 +379,19 @@ test "polyglot detection, bounded 500 loop, and runtime security primitives" {
     assert Enterprise.verify_license(lic, ent_pk)
     assert Enterprise.check_quota(lic, ent_pk, 256, 16)
     assert !Enterprise.check_quota(lic, ent_pk, 5000, 16)
+
+    let quote = Attest.tpm_quote(".", "nonce-ex-1", mldsa_sk)
+    assert Attest.verify_quote(quote, "nonce-ex-1", mldsa_pk)
+    assert !Attest.verify_quote(quote, "wrong-nonce", mldsa_pk)
+
+    assert Cluster.raft("swm", ["n1", "n2", "n3"])
+    assert Cluster.elect("swm", "n1") == 1
+    assert contains(Cluster.replicate("swm", "route", "kcp-pqc"), "term=1")
+    assert Cluster.read("swm", "n3", "route") == "kcp-pqc"
+
+    assert Billing.init("bill", "wh-hmac-ex", ent_sk)
+    let chk = Billing.checkout("bill", "acme-ai", "pro")
+    let billed_lic = Billing.webhook_process("bill", chk)
+    assert contains(Billing.verify_active("bill", billed_lic, ent_pk), "tier=pro")
+    assert contains(Billing.portal_html(ent_pk), "Korus Enterprise Sovereign Licensing")
 }

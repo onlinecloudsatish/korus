@@ -529,23 +529,24 @@ fn e2e_cli_features_500_loop_languages_and_polyglot_scanner() {
     assert!(feat_stdout.contains("Target Feature Capacity : 500"));
     assert!(feat_stdout.contains("Bounded While Iterations: 500"));
     assert!(feat_stdout.contains("Loop Stopped Cleanly    : true"));
-    assert!(feat_stdout.contains("Implemented & Verified  : 533"));
+    assert!(feat_stdout.contains("Implemented & Verified  : 536"));
     assert!(feat_stdout.contains("Open Roadmap Slots      : 0"));
     assert!(feat_stdout.contains("FULL CAPACITY COVERED"));
     assert!(feat_stdout.contains("KOR-F001"));
     assert!(feat_stdout.contains("KOR-F100"));
     assert!(feat_stdout.contains("KOR-F126"));
     assert!(feat_stdout.contains("KOR-F132"));
-    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #534 [KOR-NEXT-534]"));
+    assert!(feat_stdout.contains("KOR-F135"));
+    assert!(feat_stdout.contains("N+1 Discovery Frontier  : Slot #537 [KOR-NEXT-537]"));
     assert!(feat_stdout.contains("KOR-LANG-SOLIDITY"));
 
-    // Verify default `korus features` always reserves N+1 (534) with 1 open search scope
+    // Verify default `korus features` always reserves N+1 (537) with 1 open search scope
     let frontier_out = Command::new(bin).args(["features"]).output().unwrap();
     assert!(frontier_out.status.success());
     let f_out = String::from_utf8_lossy(&frontier_out.stdout);
-    assert!(f_out.contains("Target Feature Capacity : 534"));
-    assert!(f_out.contains("Bounded While Iterations: 534"));
-    assert!(f_out.contains("Implemented & Verified  : 533"));
+    assert!(f_out.contains("Target Feature Capacity : 537"));
+    assert!(f_out.contains("Bounded While Iterations: 537"));
+    assert!(f_out.contains("Implemented & Verified  : 536"));
     assert!(f_out.contains("Open Roadmap Slots      : 1"));
     assert!(f_out.contains("N+1 FRONTIER OPEN"));
 
@@ -2414,5 +2415,132 @@ fn e2e_enterprise_ann_gbdt_neural_shadow_prophecy_and_licensing() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_attest_raft_tcp_cluster_neural_lm_and_billing_portal() {
+    let bin = env!("CARGO_BIN_EXE_korus");
+    let dir = std::env::temp_dir().join(format!("korus_full_complete_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Live TCP Cluster Server daemon (`korus enterprise cluster-serve --listen 127.0.0.1:0`)
+    let mut srv = Command::new(bin)
+        .args(["enterprise", "cluster-serve", "--listen", "127.0.0.1:0", "--name", "e2e-raft", "--nodes", "n1,n2,n3"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn cluster-serve");
+
+    let mut srv_stdout = srv.stdout.take().unwrap();
+    let mut addr_line = String::new();
+    {
+        use std::io::{BufRead, BufReader};
+        let mut r = BufReader::new(&mut srv_stdout);
+        r.read_line(&mut addr_line).unwrap();
+    }
+    let addr = addr_line
+        .trim()
+        .strip_prefix("CLUSTER LISTENING ")
+        .expect(&format!("unexpected cluster stdout: {addr_line}"))
+        .to_string();
+
+    let ckpt_path = dir.join("lm.kornlm");
+    let kor_path = dir.join("complete_flow.kor");
+    let kor_src = format!(
+        r#"fn main() -> Str {{
+    let pk = Enterprise.keygen_pk("complete-auth")
+    let sk = Enterprise.keygen_sk("complete-auth")
+
+    // TPM/vTPM remote quote attestation & verify
+    let q = Attest.tpm_quote(".", "nonce-cli-42", sk)
+    assert Attest.verify_quote(q, "nonce-cli-42", pk)
+
+    // In-process Byzantine Raft cluster + partition fence + rejoin sync
+    assert Cluster.raft("swarm", ["n1", "n2", "n3"])
+    assert Cluster.elect("swarm", "n1") == 1
+    assert contains(Cluster.replicate("swarm", "tier", "sovereign"), "index=1")
+    assert Cluster.set_alive("swarm", "n2", false)
+    assert contains(Cluster.replicate("swarm", "pqc", "fips204"), "index=2")
+    assert Cluster.set_alive("swarm", "n2", true)
+    assert Cluster.read("swarm", "n2", "pqc") == "fips204"
+
+    // Live TCP Cluster daemon roundtrip over std::net::TcpStream
+    assert Cluster.tcp_send("{addr}", "PING") == "PONG"
+    assert contains(Cluster.tcp_send("{addr}", "REPLICATE|agent_key|mlkem768"), "COMMITTED|")
+    assert Cluster.tcp_send("{addr}", "GET|agent_key") == "VAL|mlkem768"
+    assert contains(Cluster.tcp_send("{addr}", "STATUS"), "leader=n1")
+    assert Cluster.tcp_send("{addr}", "SHUTDOWN") == "BYE"
+
+    // Neural cross-entropy LM training + SHA-256 KORNLM1! checkpoint save/load
+    let vsz = Neural.bpe_train("lm_tok", ["korus sovereign agent", "korus sovereign agent"], 280)
+    let tids = Neural.bpe_encode("lm_tok", "korus sovereign agent korus sovereign agent")
+    assert Neural.transformer_init("lm_m", vsz, 16, 2, 77)
+    let loss = Neural.train_lm("lm_m", tids, 10, 0.3)
+    assert loss >= 0.0
+    assert Neural.save("lm_m", "{ckpt}")
+    assert Neural.load("lm_m2", "{ckpt}")
+    assert Neural.generate("lm_m2", tids, 3) == Neural.generate("lm_m", tids, 3)
+
+    // Enterprise Billing checkout -> signed HMAC webhook -> license active
+    assert Billing.init("saas", "wh-secret-e2e", sk)
+    let chk = Billing.checkout("saas", "initech", "sovereign")
+    let tok = Billing.webhook_process("saas", chk)
+    assert contains(Billing.verify_active("saas", tok, pk), "tier=sovereign")
+    "ALL-COMPLETE-OK"
+}}
+"#,
+        addr = addr,
+        ckpt = ckpt_path.display()
+    );
+    fs::write(&kor_path, kor_src).unwrap();
+
+    let run_out = Command::new(bin).args(["run", kor_path.to_str().unwrap()]).output().unwrap();
+    let _ = srv.wait();
+    assert!(
+        run_out.status.success(),
+        "complete_flow failed:\n{}\n{}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("ALL-COMPLETE-OK"));
+
+    // 2. CLI `korus enterprise attest` + `korus enterprise billing-checkout`
+    let kg = Command::new(bin).args(["enterprise", "keygen", "--seed", "att-s"]).output().unwrap();
+    let kg_s = String::from_utf8_lossy(&kg.stdout);
+    let pk_s = &kg_s[kg_s.find("\"pk_b64\":\"").unwrap() + 10..];
+    let pk_b64 = &pk_s[..pk_s.find('"').unwrap()];
+    let sk_s = &kg_s[kg_s.find("\"sk_b64\":\"").unwrap() + 10..];
+    let sk_b64 = &sk_s[..sk_s.find('"').unwrap()];
+
+    let att = Command::new(bin)
+        .args(["enterprise", "attest", ".", "--nonce", "cli-n7", "--sk", sk_b64])
+        .output()
+        .unwrap();
+    assert!(att.status.success());
+    let att_out = String::from_utf8_lossy(&att.stdout);
+    let q_bundle = att_out.lines().find(|l| l.starts_with("QUOTE ")).unwrap().strip_prefix("QUOTE ").unwrap();
+    let ver_att = Command::new(bin)
+        .args(["enterprise", "attest", "--verify", q_bundle, "--nonce", "cli-n7", "--pk", pk_b64])
+        .output()
+        .unwrap();
+    assert!(ver_att.status.success());
+    assert!(String::from_utf8_lossy(&ver_att.stdout).contains("ATTEST VALID"));
+
+    let bill = Command::new(bin)
+        .args(["enterprise", "billing-checkout", "--tenant", "cyberdyne", "--tier", "enterprise", "--sk", sk_b64])
+        .output()
+        .unwrap();
+    assert!(bill.status.success());
+    let bill_s = String::from_utf8_lossy(&bill.stdout);
+    let lic_tok = bill_s.lines().find(|l| l.starts_with("LICENSE=")).unwrap().strip_prefix("LICENSE=").unwrap();
+    let ver_lic = Command::new(bin)
+        .args(["enterprise", "license-verify", "--token", lic_tok, "--pk", pk_b64])
+        .output()
+        .unwrap();
+    assert!(ver_lic.status.success());
+    assert!(String::from_utf8_lossy(&ver_lic.stdout).contains("VALID tenant=cyberdyne tier=enterprise"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 

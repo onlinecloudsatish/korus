@@ -2111,9 +2111,171 @@ pub fn cmd_enterprise(args: &[String]) -> i32 {
             }
             0
         }
+        "attest" => {
+            let mut target = ".".to_string();
+            let mut nonce = "korus-attest-nonce".to_string();
+            let mut sk = String::new();
+            let mut pk = String::new();
+            let mut verify_bundle: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--nonce" if i + 1 < args.len() => {
+                        nonce = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--sk" if i + 1 < args.len() => {
+                        sk = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--pk" if i + 1 < args.len() => {
+                        pk = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--verify" if i + 1 < args.len() => {
+                        verify_bundle = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with("--") => {
+                        target = other.to_string();
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise attest` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if let Some(bundle) = verify_bundle {
+                if pk.is_empty() {
+                    eprintln!("`--verify` requires `--pk PK_B64`");
+                    return 1;
+                }
+                if korus_security::attest_cluster::verify_tpm_quote(&bundle, &nonce, &pk) {
+                    println!("ATTEST VALID nonce={nonce}");
+                    return 0;
+                }
+                eprintln!("ATTEST INVALID");
+                return 2;
+            }
+            if sk.is_empty() {
+                sk = korus_security::crypto::mldsa65_keygen_sk_b64(b"korus-attest-authority");
+            }
+            match korus_security::attest_cluster::generate_tpm_quote(Path::new(&target), &nonce, &sk) {
+                Ok(q) => {
+                    println!("MODE={} TPM={} PCR0={} PCR7={}", q.mode, q.tpm_version, q.pcr0_firmware, q.pcr7_runtime);
+                    println!("QUOTE {}", q.to_bundle());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("attest error: {e}");
+                    1
+                }
+            }
+        }
+        "cluster-serve" => {
+            let mut listen = "127.0.0.1:0".to_string();
+            let mut name = "korus-raft".to_string();
+            let mut nodes_csv = "n1,n2,n3".to_string();
+            let mut seed = "korus-cluster-authority".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--name" if i + 1 < args.len() => {
+                        name = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--nodes" if i + 1 < args.len() => {
+                        nodes_csv = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--seed" if i + 1 < args.len() => {
+                        seed = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise cluster-serve` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            let node_ids: Vec<String> = nodes_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let sk = korus_security::crypto::mldsa65_keygen_sk_b64(seed.as_bytes());
+            if let Err(e) = korus_security::attest_cluster::serve_cluster_tcp(&name, &node_ids, &listen, &sk) {
+                eprintln!("cluster-serve failed: {e}");
+                return 1;
+            }
+            0
+        }
+        "billing-checkout" => {
+            let mut tenant = String::new();
+            let mut tier_s = "pro".to_string();
+            let mut wh_key = "korus-billing-hmac".to_string();
+            let mut sk = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tenant" if i + 1 < args.len() => {
+                        tenant = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--tier" if i + 1 < args.len() => {
+                        tier_s = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--webhook-key" if i + 1 < args.len() => {
+                        wh_key = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--sk" if i + 1 < args.len() => {
+                        sk = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown `korus enterprise billing-checkout` flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            if tenant.is_empty() {
+                eprintln!("usage: korus enterprise billing-checkout --tenant NAME --tier <pro|enterprise|sovereign> [--webhook-key K] [--sk SK_B64]");
+                return 1;
+            }
+            if sk.is_empty() {
+                sk = korus_security::crypto::mldsa65_keygen_sk_b64(b"korus-enterprise-authority");
+            }
+            let Ok(tier) = korus_security::enterprise::LicenseTier::parse(&tier_s) else {
+                eprintln!("invalid tier `{tier_s}`");
+                return 1;
+            };
+            let mut reg = korus_security::attest_cluster::BillingRegistry::new(&wh_key, &sk);
+            let now = korus_security::enterprise::current_unix_secs();
+            match reg.create_signed_checkout(&tenant, tier, now) {
+                Ok(rec) => {
+                    println!("SIG={}", rec.signature_header);
+                    println!("PAYLOAD={}", rec.payload_json);
+                    if let Ok(tok) = reg.process_webhook(&rec.signature_header, &rec.payload_json) {
+                        println!("LICENSE={tok}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("billing checkout failed: {e}");
+                    1
+                }
+            }
+        }
         _ => {
             println!(
-                "korus enterprise — Open-Core Governance, IVF-ANN Index, Shadow-FS & Pre-Cognitive Prophecy\n\
+                "korus enterprise — Open-Core Governance, IVF-ANN Index, Shadow-FS, Pre-Cognitive Prophecy, TPM Attest, Raft & Billing\n\
                  \n\
                  SUBCOMMANDS:\n\
                    korus enterprise keygen [--seed SEED]\n\
@@ -2121,7 +2283,10 @@ pub fn cmd_enterprise(args: &[String]) -> i32 {
                    korus enterprise license-verify --token TOKEN --pk PK_B64 [--agents N] [--nodes N]\n\
                    korus enterprise index <dir> [--out FILE.korann] [--buckets N] [--chunk N] [--query Q] [--top K]\n\
                    korus enterprise prophecy <path> [--sk SK_B64] [--strict-max SCORE] | --verify-cert CERT --pk PK_B64\n\
-                   korus enterprise shadow-run --workspace DIR --stage REL (--content STR | --from FILE) [--commit]"
+                   korus enterprise shadow-run --workspace DIR --stage REL (--content STR | --from FILE) [--commit]\n\
+                   korus enterprise attest [PATH] [--nonce N] [--sk SK | --verify QUOTE --pk PK]\n\
+                   korus enterprise cluster-serve --listen HOST:PORT [--name N] [--nodes n1,n2,n3]\n\
+                   korus enterprise billing-checkout --tenant NAME --tier <pro|enterprise|sovereign> [--webhook-key K] [--sk SK]"
             );
             0
         }

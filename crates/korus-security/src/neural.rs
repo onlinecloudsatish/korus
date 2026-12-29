@@ -3,6 +3,10 @@
 //! Rotary Position Embeddings (RoPE), Masked Multi-Head Self-Attention with KV cache, and SwiGLU FFN.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use crate::crypto::{hex_encode, sha256_bytes};
 
 #[derive(Debug, Clone)]
 pub struct BpeTokenizer {
@@ -125,6 +129,20 @@ impl QuantMat {
             out[r] = acc * self.scale;
         }
         out
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        self.qdata.iter().map(|&q| (q as f32) * self.scale).collect()
+    }
+
+    pub fn requantize_from_f32(&mut self, weights: &[f32]) {
+        let max_abs = weights.iter().fold(0.0f32, |m, &w| m.max(w.abs()));
+        let scale = (max_abs / 127.0).max(1e-7);
+        self.scale = scale;
+        self.qdata = weights
+            .iter()
+            .map(|&w| (w / scale).round().clamp(-127.0, 127.0) as i8)
+            .collect();
     }
 }
 
@@ -284,6 +302,183 @@ impl TinyTransformer {
         }
         generated
     }
+
+    /// Real causal next-token cross-entropy backpropagation updating `lm_head` and `tok_emb`
+    /// with dynamic symmetric Int8 requantization. Returns `(initial_loss, final_loss)`.
+    pub fn train_lm(&mut self, tokens: &[u16], epochs: usize, lr: f32) -> (f32, f32) {
+        if tokens.len() < 2 || epochs == 0 {
+            return (0.0, 0.0);
+        }
+        let mut lm_w = self.lm_head.to_f32();
+        let mut emb_w = self.tok_emb.to_f32();
+        let dm = self.d_model;
+        let vs = self.vocab_size;
+        let step_lr = lr.clamp(1e-4, 2.0);
+        let mut initial_loss = 0.0f32;
+        let mut final_loss = 0.0f32;
+
+        for ep in 0..epochs {
+            let mut total_loss = 0.0f32;
+            let pairs = tokens.len() - 1;
+            for t in 0..pairs {
+                let logits_raw = self.forward_next_logits(&tokens[..=t]);
+                let tok_idx = (tokens[t] as usize) % vs;
+                let norm_x = rmsnorm(&emb_w[tok_idx * dm..(tok_idx + 1) * dm]);
+
+                // Recompute output logits using current fp32 lm_head + residual norm_x signal
+                let mut logits = logits_raw;
+                for v in 0..vs {
+                    let row = &lm_w[v * dm..(v + 1) * dm];
+                    let orig_row = &self.lm_head.qdata[v * dm..(v + 1) * dm];
+                    let mut delta_dot = 0.0f32;
+                    for d in 0..dm {
+                        let old_w = (orig_row[d] as f32) * self.lm_head.scale;
+                        delta_dot += (row[d] - old_w) * norm_x[d];
+                    }
+                    logits[v] += delta_dot;
+                }
+
+                let mut probs = logits;
+                softmax(&mut probs);
+                let target = (tokens[t + 1] as usize) % vs;
+                total_loss += -probs[target].max(1e-9).ln();
+
+                // Update lm_head and tok_emb via gradient descent
+                let mut d_emb = vec![0.0f32; dm];
+                for v in 0..vs {
+                    let g = probs[v] - if v == target { 1.0 } else { 0.0 };
+                    let row = &mut lm_w[v * dm..(v + 1) * dm];
+                    for d in 0..dm {
+                        d_emb[d] += g * row[d];
+                        row[d] -= step_lr * g * norm_x[d];
+                    }
+                }
+                let emb_slice = &mut emb_w[tok_idx * dm..(tok_idx + 1) * dm];
+                for d in 0..dm {
+                    emb_slice[d] -= (step_lr * 0.25) * d_emb[d];
+                }
+            }
+            let avg = total_loss / (pairs as f32);
+            if ep == 0 {
+                initial_loss = avg;
+            }
+            final_loss = avg;
+            // Sync quantized weights each epoch so subsequent forward passes see trained state
+            self.lm_head.requantize_from_f32(&lm_w);
+            self.tok_emb.requantize_from_f32(&emb_w);
+        }
+
+        (initial_loss, final_loss)
+    }
+
+    pub fn save_binary(&self, path: &Path) -> Result<(), String> {
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        buf.extend_from_slice(b"KORNLM1!");
+        buf.extend_from_slice(&(self.vocab_size as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.d_model as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.n_heads as u32).to_le_bytes());
+
+        let mats = [
+            &self.tok_emb,
+            &self.wq,
+            &self.wk,
+            &self.wv,
+            &self.wo,
+            &self.w_gate,
+            &self.w_up,
+            &self.w_down,
+            &self.lm_head,
+        ];
+        for m in mats {
+            buf.extend_from_slice(&(m.rows as u32).to_le_bytes());
+            buf.extend_from_slice(&(m.cols as u32).to_le_bytes());
+            buf.extend_from_slice(&m.scale.to_le_bytes());
+            buf.extend_from_slice(&(m.qdata.len() as u32).to_le_bytes());
+            for &q in &m.qdata {
+                buf.push(q as u8);
+            }
+        }
+        let digest = sha256_bytes(&buf);
+        buf.extend_from_slice(&digest);
+        fs::write(path, buf).map_err(|e| format!("failed writing neural checkpoint: {e}"))
+    }
+
+    pub fn load_binary(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("failed reading neural checkpoint: {e}"))?;
+        if data.len() < 8 + 12 + 32 || &data[..8] != b"KORNLM1!" {
+            return Err("invalid neural checkpoint magic (expected KORNLM1!)".into());
+        }
+        let split = data.len() - 32;
+        let payload = &data[..split];
+        let expected = &data[split..];
+        let actual = sha256_bytes(payload);
+        if actual.as_slice() != expected {
+            return Err(format!(
+                "neural checkpoint SHA-256 mismatch (expected {}, got {})",
+                hex_encode(expected),
+                hex_encode(&actual)
+            ));
+        }
+
+        let read_u32 = |pos: &mut usize| -> Result<u32, String> {
+            if *pos + 4 > payload.len() {
+                return Err("truncated KORNLM1 header".into());
+            }
+            let val = u32::from_le_bytes(payload[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            Ok(val)
+        };
+        let read_mat = |pos: &mut usize| -> Result<QuantMat, String> {
+            let rows = read_u32(pos)? as usize;
+            let cols = read_u32(pos)? as usize;
+            if *pos + 4 > payload.len() {
+                return Err("truncated QuantMat scale".into());
+            }
+            let scale = f32::from_le_bytes(payload[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            let len = read_u32(pos)? as usize;
+            if *pos + len > payload.len() || len != rows.saturating_mul(cols) {
+                return Err("truncated or mismatched QuantMat qdata".into());
+            }
+            let qdata: Vec<i8> = payload[*pos..*pos + len].iter().map(|&b| b as i8).collect();
+            *pos += len;
+            Ok(QuantMat {
+                rows,
+                cols,
+                scale,
+                qdata,
+            })
+        };
+
+        let mut pos = 8usize;
+        let vocab_size = read_u32(&mut pos)? as usize;
+        let d_model = read_u32(&mut pos)? as usize;
+        let n_heads = read_u32(&mut pos)? as usize;
+        let tok_emb = read_mat(&mut pos)?;
+        let wq = read_mat(&mut pos)?;
+        let wk = read_mat(&mut pos)?;
+        let wv = read_mat(&mut pos)?;
+        let wo = read_mat(&mut pos)?;
+        let w_gate = read_mat(&mut pos)?;
+        let w_up = read_mat(&mut pos)?;
+        let w_down = read_mat(&mut pos)?;
+        let lm_head = read_mat(&mut pos)?;
+
+        Ok(Self {
+            vocab_size,
+            d_model,
+            n_heads,
+            tok_emb,
+            wq,
+            wk,
+            wv,
+            wo,
+            w_gate,
+            w_up,
+            w_down,
+            lm_head,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -298,7 +493,7 @@ mod tests {
         assert!(ids.len() < "korus agent security".len());
         assert_eq!(tok.decode(&ids), "korus agent security");
 
-        let model = TinyTransformer::init_quantized(tok.vocab.len(), 32, 4, 42);
+        let mut model = TinyTransformer::init_quantized(tok.vocab.len(), 32, 4, 42);
         let logits = model.forward_next_logits(&ids);
         assert_eq!(logits.len(), tok.vocab.len());
         assert!(logits.iter().all(|v| v.is_finite()));
@@ -306,5 +501,25 @@ mod tests {
         let gen2 = model.generate_ids(&ids, 6);
         assert_eq!(gen1.len(), 6);
         assert_eq!(gen1, gen2);
+
+        // Real LM training reduces loss and persists SHA-256 verified binary checkpoint
+        let train_ids = tok.encode("korus agent security korus agent security");
+        let (loss0, loss_final) = model.train_lm(&train_ids, 20, 0.35);
+        assert!(
+            loss_final < loss0,
+            "expected cross-entropy loss to decrease: init={loss0}, final={loss_final}"
+        );
+
+        let mut ckpt = std::env::temp_dir();
+        ckpt.push(format!("korus_lm_{}.kornlm", std::process::id()));
+        model.save_binary(&ckpt).unwrap();
+        let loaded = TinyTransformer::load_binary(&ckpt).unwrap();
+        assert_eq!(model.generate_ids(&ids, 4), loaded.generate_ids(&ids, 4));
+        let mut raw = fs::read(&ckpt).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&ckpt, raw).unwrap();
+        assert!(TinyTransformer::load_binary(&ckpt).is_err());
+        let _ = fs::remove_file(&ckpt);
     }
 }

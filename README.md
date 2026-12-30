@@ -124,7 +124,7 @@ Standalone applications built using Korus live in their own repositories:
 
 | Application | Repository | Description |
 | :--- | :--- | :--- |
-| **KorPost** | [onlinecloudsatish/korpost](https://github.com/onlinecloudsatish/korpost) | Enterprise ultra-light Postman & Transfuse alternative (**573 KB** binary, **1.21 MiB** idle RSS Web UI, interactive collection/auth/JWT UI, JWT HS256, OAuth2, mTLS, Basic, HMAC signing, ChaCha20-Poly1305 Vault, SHA-256/HMAC Audit Chain, Postman/Bruno imports, Redacted MCP) |
+| **KorPost** | [onlinecloudsatish/korpost](https://github.com/onlinecloudsatish/korpost) | Enterprise Post-Quantum API client in Korus + pure-Rust (**648 KB** binary, **1.28 MiB** idle RSS Web UI, batch `run-all` chaining, multipart `-F`, binary `--out`, WebSocket `ws`, FIPS 204 `ML-DSA-65` PQ-JWT & Receipts, OAuth2, mTLS, JWT HS256, HMAC signing, ChaCha20-Poly1305 Vault, Audit Chain, Redacted MCP) |
 
 ---
 

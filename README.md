@@ -126,6 +126,7 @@ Standalone applications built using Korus live in their own repositories:
 | :--- | :--- | :--- |
 | **KorPost** | [onlinecloudsatish/korpost](https://github.com/onlinecloudsatish/korpost) | Enterprise Post-Quantum API client in Korus + pure-Rust (**648 KB** binary, **1.28 MiB** idle RSS Web UI, batch `run-all` chaining, multipart `-F`, binary `--out`, WebSocket `ws`, FIPS 204 `ML-DSA-65` PQ-JWT & Receipts, OAuth2, mTLS, JWT HS256, HMAC signing, ChaCha20-Poly1305 Vault, Audit Chain, Redacted MCP) |
 | **KorBoard** | [onlinecloudsatish/korboard](https://github.com/onlinecloudsatish/korboard) | WOW Slack + `msgboard` alternative in Korus + pure-Rust (**612 KB** Linux / **571 KB** `.exe`, **1.32 MiB** idle RSS 3-pane Web UI + live SSE, reactions, threads, pins, polls, canvas, Kanban, `Ctrl+K`, presence, slash commands, automations, Python/Node SDKs, `desktop/` Electron, FIPS 204 PQC decisions, SHA-256 WAL, MCP) |
+| **KorDB** | [onlinecloudsatish/kordb](https://github.com/onlinecloudsatish/kordb) | Production-grade ACID WAL database engine & DBeaver-surpassing universal SQL IDE in Korus + pure-Rust (**752 KB** Linux / **708 KB** `.exe`, zero crates, fsync SHA-256 WAL + `VACUUM`, B-Tree indexes, `BEGIN/COMMIT/ROLLBACK`, `JOIN`/`GROUP BY`/`EXPLAIN`, PostgreSQL v3 + SQLite + CSV connectors, live SVG ER Diagram, FIPS 204 DDL receipts, MCP) |
 
 ---
 
